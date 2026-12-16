@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>生成完成 - 预览</title>
+    <title>生成完成 - 自助式语音视频生成系统</title>
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-gray-100 min-h-screen flex flex-col items-center justify-center">
@@ -10,25 +10,121 @@
     <div class="bg-white p-8 rounded-2xl shadow-xl max-w-4xl w-full">
         <div class="flex justify-between items-center mb-6">
             <h1 class="text-2xl font-bold text-gray-800">🎉 视频生成成功</h1>
-            <a href="/" class="text-gray-500 hover:text-blue-600">返回首页</a>
+            <div class="flex items-center gap-3 text-sm">
+                <button id="open-history-btn" type="button" onclick="openHistoryDrawer()"
+                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold transition-colors shadow-sm">
+                    <span>🎬 我的视频</span>
+                    <span id="history-count-pill" class="hidden px-1.5 py-0.5 rounded-full bg-blue-600 text-white text-[10px] leading-none">0</span>
+                </button>
+                <a href="/" class="text-gray-500 hover:text-blue-600">返回首页</a>
+            </div>
         </div>
 
         <!-- Video Player -->
         <div class="aspect-w-16 aspect-h-9 bg-black rounded-xl overflow-hidden mb-6 shadow-lg">
-            <video controls class="w-full h-full" poster="">
-                <source src="{{ url_for('static', filename='outputs/' + filename) }}" type="video/mp4">
+            <video id="result-video" controls class="w-full h-full" poster="">
+                <source id="result-source" src="{{ url_for('static', filename='outputs/' + filename) }}" type="video/mp4">
                 您的浏览器不支持视频标签。
             </video>
         </div>
 
+        <!-- 🆕 数字人比例调整（仅当该任务留有可重合成素材时显示） -->
+        <div id="recompose-panel" class="hidden mb-6 p-5 rounded-xl bg-gray-50 border border-gray-200">
+            <div class="flex items-start justify-between mb-3">
+                <div>
+                    <h2 class="font-semibold text-gray-800">调整数字人画面比例</h2>
+                    <p class="text-xs text-gray-500 mt-1">
+                        复用已生成的数字人重新合成，<b>不重新调用云端、不产生费用</b>；结果保存为新文件，原视频保留。
+                    </p>
+                </div>
+            </div>
+            <div class="grid grid-cols-3 gap-3 mb-4">
+                <button type="button" data-ratio="0.6667"
+                        class="ratio-btn px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
+                    <div class="text-lg font-bold text-gray-700">2/3</div>
+                    <div class="text-xs text-gray-500">三分之二</div>
+                </button>
+                <button type="button" data-ratio="0.5"
+                        class="ratio-btn px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
+                    <div class="text-lg font-bold text-gray-700">1/2</div>
+                    <div class="text-xs text-gray-500">二分之一</div>
+                </button>
+                <button type="button" data-ratio="0.3333"
+                        class="ratio-btn px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
+                    <div class="text-lg font-bold text-gray-700">1/3</div>
+                    <div class="text-xs text-gray-500">三分之一</div>
+                </button>
+            </div>
+            <div id="recompose-status" class="text-sm text-gray-600 min-h-[20px]"></div>
+        </div>
+
         <div class="flex justify-end gap-4">
             <a href="/" class="px-6 py-2.5 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 transition">再做一个</a>
-            <a href="{{ url_for('download', filename=filename) }}" class="px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 shadow-md flex items-center transition">
+            <a id="download-link" href="{{ url_for('download', filename=filename) }}" class="px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 shadow-md flex items-center transition">
                 <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
                 下载视频
             </a>
         </div>
     </div>
+
+    <script>
+        // 文件名形如 <session_id>_<原名>.mp4 或 <session>_r50_output.mp4，
+        // 取第一段下划线前的部分作为 session_id
+        const FILENAME = {{ filename | tojson }};
+        const SESSION_ID = FILENAME.split('_')[0];
+
+        const panel  = document.getElementById('recompose-panel');
+        const status = document.getElementById('recompose-status');
+
+        // 先问后端还有没有留档素材，有才显示调整面板
+        fetch(`/api/recompose/available/${SESSION_ID}`)
+            .then(r => r.json())
+            .then(d => {
+                if (d.available) {
+                    panel.classList.remove('hidden');
+                    status.textContent = `该任务第 ${d.dh_pages.join('、')} 页含数字人，可调整比例。`;
+                }
+            })
+            .catch(() => {});
+
+        document.querySelectorAll('.ratio-btn').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const ratio = btn.dataset.ratio;
+                document.querySelectorAll('.ratio-btn').forEach(b => {
+                    b.disabled = true;
+                    b.classList.add('opacity-50', 'cursor-not-allowed');
+                });
+                btn.classList.remove('opacity-50');
+                btn.classList.add('border-blue-500', 'bg-blue-50');
+                status.innerHTML = '⏳ 正在用已有素材重新合成，请稍候（不产生费用）...';
+
+                try {
+                    const fd = new FormData();
+                    fd.append('session_id', SESSION_ID);
+                    fd.append('height_ratio', ratio);
+                    const resp = await fetch('/api/recompose', { method: 'POST', body: fd });
+                    const data = await resp.json();
+                    if (!resp.ok) throw new Error(data.error || '重合成失败');
+
+                    // 换源并强制重载，加时间戳避开浏览器缓存
+                    const video = document.getElementById('result-video');
+                    document.getElementById('result-source').src = data.url + '?t=' + Date.now();
+                    video.load();
+                    document.getElementById('download-link').href = '/download/' + data.filename;
+                    status.innerHTML = `✅ 已重新合成：<code class="text-xs">${data.filename}</code>（原视频仍保留）`;
+                } catch (e) {
+                    status.innerHTML = `❌ ${e.message}`;
+                } finally {
+                    document.querySelectorAll('.ratio-btn').forEach(b => {
+                        b.disabled = false;
+                        b.classList.remove('opacity-50', 'cursor-not-allowed');
+                    });
+                }
+            });
+        });
+    </script>
+
+    {% include '_history_drawer.html' %}
 
 </body>
 </html>

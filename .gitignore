@@ -101,3 +101,10 @@ heygen_avatars_mcp_account_backup.json
 heygen_pending.json
 
 static/outputs/recompose/
+static/outputs/thumbs/
+data/p2v_demo.db
+data/*.bak_*
+data/demo_sessions.json
+logs/
+nul
+.kimi-code/

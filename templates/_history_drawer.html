@@ -1,0 +1,413 @@
+<!-- 🆕 右侧滑出抽屉公共组件：我的视频（首页与预览页共用，只读不提供删除） -->
+<style>
+    #history-drawer {
+        transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    #history-drawer-backdrop {
+        transition: opacity 0.24s ease;
+    }
+</style>
+
+<div id="history-drawer-backdrop" onclick="closeHistoryDrawer()"
+     class="fixed inset-0 bg-black/40 z-40 opacity-0 pointer-events-none"></div>
+
+<aside id="history-drawer" aria-label="我的视频资产"
+       class="fixed top-0 right-0 bottom-0 w-full sm:w-[460px] max-w-[95vw] bg-white border-l border-gray-200 shadow-2xl z-50 flex flex-col translate-x-full">
+    <!-- 抽屉头部 -->
+    <div class="px-5 py-4 border-b border-gray-200 flex items-center justify-between bg-white">
+        <div class="flex items-center gap-2">
+            <h2 class="text-base font-bold text-gray-900">🎬 我的视频</h2>
+            <span id="history-total-label" class="text-xs text-gray-400">加载中...</span>
+        </div>
+        <div class="flex items-center gap-2">
+            <button type="button" onclick="loadHistoryVideos()" title="刷新列表"
+                    class="px-2.5 py-1 rounded-lg text-xs text-gray-500 hover:text-blue-600 hover:bg-gray-100 transition-colors">
+                ↻ 刷新
+            </button>
+            <button type="button" onclick="closeHistoryDrawer()" title="关闭 (ESC)"
+                    class="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors text-base">
+                ✕
+            </button>
+        </div>
+    </div>
+
+    <!-- 搜索与模式筛选 -->
+    <div class="px-5 py-3 border-b border-gray-100 bg-gray-50/80 space-y-2.5">
+        <div class="relative">
+            <input id="history-search-input" type="text" placeholder="搜索 PPT 名称或配音角色..."
+                   class="w-full pl-8 pr-3 py-2 text-xs rounded-xl border border-gray-200 bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500" />
+            <svg class="w-4 h-4 text-gray-400 absolute left-2.5 top-2.5 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
+            </svg>
+        </div>
+        <div id="history-mode-filters" class="flex items-center gap-1.5 flex-wrap text-xs">
+            <button type="button" data-mode="all" onclick="setHistoryMode('all')"
+                    class="history-mode-btn px-3 py-1 rounded-full bg-blue-600 text-white font-medium transition-colors">全部</button>
+            <button type="button" data-mode="studio" onclick="setHistoryMode('studio')"
+                    class="history-mode-btn px-3 py-1 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-100 transition-colors">演播室</button>
+            <button type="button" data-mode="default" onclick="setHistoryMode('default')"
+                    class="history-mode-btn px-3 py-1 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-100 transition-colors">标准全屏</button>
+            {% if digital_human_enabled %}
+            <button type="button" data-mode="presenter" onclick="setHistoryMode('presenter')"
+                    class="history-mode-btn px-3 py-1 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-100 transition-colors">数字人</button>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- 内嵌轻量视频播放器（点击播放展开） -->
+    <div id="history-mini-player" class="hidden px-5 py-3 border-b border-gray-200 bg-gray-900 text-white">
+        <div class="flex items-center justify-between gap-2 mb-2">
+            <span id="history-player-title" class="text-xs font-semibold truncate">正在播放</span>
+            <button type="button" onclick="closeHistoryPlayer()"
+                    class="text-xs text-gray-300 hover:text-white shrink-0">收起预览 ✕</button>
+        </div>
+        <video id="history-player-video" controls class="w-full max-h-52 rounded-lg bg-black"></video>
+    </div>
+
+    <!-- 资产列表区域 -->
+    <div id="history-list-container" class="flex-1 overflow-y-auto p-4 space-y-3 bg-gray-50/40">
+        <div class="py-12 text-center text-xs text-gray-400">正在加载历史视频...</div>
+    </div>
+
+    <!-- 底部：分页 -->
+    <div class="px-5 py-3 border-t border-gray-200 bg-white flex items-center justify-between text-xs text-gray-500">
+        <span class="text-[11px] text-gray-400">仅展示2026/12/3上线后新生成资产</span>
+        <div class="flex items-center gap-2">
+            <button id="history-prev-btn" type="button" onclick="changeHistoryPage(-1)"
+                    class="px-2.5 py-1 rounded-lg border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed">上一页</button>
+            <span id="history-page-info" class="tabular-nums">1 / 1</span>
+            <button id="history-next-btn" type="button" onclick="changeHistoryPage(1)"
+                    class="px-2.5 py-1 rounded-lg border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed">下一页</button>
+        </div>
+    </div>
+</aside>
+
+<script>
+    // ─── 右侧滑出抽屉：我的视频（历史资产） ───
+    const _historyState = {
+        open: false,
+        mode: 'all',
+        q: '',
+        page: 1,
+        pageSize: 10,
+        totalPages: 1,
+        pollTimer: null,
+        searchTimer: null,
+        items: []
+    };
+
+    const _HISTORY_MODE_META = {
+        studio:    { label: '演播室',   badge: 'bg-purple-600/85' },
+        default:   { label: '标准全屏', badge: 'bg-emerald-600/85' },
+        presenter: { label: '数字人',   badge: 'bg-cyan-600/85' }
+    };
+
+    function _escHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function _fmtDuration(sec) {
+        const s = Math.max(0, Math.round(Number(sec) || 0));
+        if (!s) return '';
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    }
+
+    function _fmtSize(bytes) {
+        const b = Number(bytes) || 0;
+        if (!b) return '-';
+        if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
+        return Math.max(1, Math.round(b / 1024)) + ' KB';
+    }
+
+    function _fmtTime(ts) {
+        if (!ts) return '';
+        const d = new Date(ts * 1000);
+        const now = new Date();
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        const sameDay = d.getFullYear() === now.getFullYear() &&
+                        d.getMonth() === now.getMonth() &&
+                        d.getDate() === now.getDate();
+        if (sameDay) return `今天 ${hh}:${mm}`;
+        const mo = String(d.getMonth() + 1).padStart(2, '0');
+        const da = String(d.getDate()).padStart(2, '0');
+        return `${mo}-${da} ${hh}:${mm}`;
+    }
+
+    function openHistoryDrawer() {
+        _historyState.open = true;
+        const drawer = document.getElementById('history-drawer');
+        const backdrop = document.getElementById('history-drawer-backdrop');
+        if (drawer) {
+            drawer.classList.remove('translate-x-full');
+            drawer.classList.add('translate-x-0');
+        }
+        if (backdrop) {
+            backdrop.classList.remove('opacity-0', 'pointer-events-none');
+            backdrop.classList.add('opacity-100');
+        }
+        loadHistoryVideos();
+    }
+
+    function closeHistoryDrawer() {
+        _historyState.open = false;
+        const drawer = document.getElementById('history-drawer');
+        const backdrop = document.getElementById('history-drawer-backdrop');
+        if (drawer) {
+            drawer.classList.remove('translate-x-0');
+            drawer.classList.add('translate-x-full');
+        }
+        if (backdrop) {
+            backdrop.classList.remove('opacity-100');
+            backdrop.classList.add('opacity-0', 'pointer-events-none');
+        }
+        closeHistoryPlayer();
+        if (_historyState.pollTimer) {
+            clearTimeout(_historyState.pollTimer);
+            _historyState.pollTimer = null;
+        }
+    }
+
+    function setHistoryMode(mode) {
+        _historyState.mode = mode;
+        _historyState.page = 1;
+        document.querySelectorAll('.history-mode-btn').forEach(btn => {
+            const active = btn.dataset.mode === mode;
+            btn.className = active
+                ? 'history-mode-btn px-3 py-1 rounded-full bg-blue-600 text-white font-medium transition-colors'
+                : 'history-mode-btn px-3 py-1 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-100 transition-colors';
+        });
+        loadHistoryVideos();
+    }
+
+    function changeHistoryPage(delta) {
+        const next = _historyState.page + delta;
+        if (next < 1 || next > _historyState.totalPages) return;
+        _historyState.page = next;
+        loadHistoryVideos();
+    }
+
+    function playHistoryVideo(idx) {
+        const item = _historyState.items[idx];
+        if (!item || !item.video_url) return;
+        // 若在 preview 页，先暂停页面主播放器，避免双音轨重叠
+        const mainVideo = document.getElementById('result-video');
+        if (mainVideo && !mainVideo.paused) {
+            try { mainVideo.pause(); } catch (_) {}
+        }
+        const wrap = document.getElementById('history-mini-player');
+        const video = document.getElementById('history-player-video');
+        const titleEl = document.getElementById('history-player-title');
+        const vTag = (item.title_count > 1 || item.version_no > 1) ? ` v${item.version_no}` : '';
+        titleEl.textContent = `${item.title}${vTag}`;
+        video.src = item.video_url;
+        wrap.classList.remove('hidden');
+        video.play().catch(() => {});
+    }
+
+    function closeHistoryPlayer() {
+        const wrap = document.getElementById('history-mini-player');
+        const video = document.getElementById('history-player-video');
+        if (video) {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+        }
+        if (wrap) wrap.classList.add('hidden');
+    }
+
+    async function loadHistoryVideos(silent = false) {
+        if (_historyState.pollTimer) {
+            clearTimeout(_historyState.pollTimer);
+            _historyState.pollTimer = null;
+        }
+        const container = document.getElementById('history-list-container');
+        if (!silent && container) {
+            container.innerHTML = '<div class="py-12 text-center text-xs text-gray-400">正在加载历史视频...</div>';
+        }
+
+        try {
+            const params = new URLSearchParams({
+                q: _historyState.q,
+                mode: _historyState.mode,
+                page: String(_historyState.page),
+                page_size: String(_historyState.pageSize)
+            });
+            const resp = await fetch(`/api/videos?${params.toString()}`);
+            if (resp.status === 404) {
+                if (container) {
+                    container.innerHTML = '<div class="py-12 text-center text-xs text-gray-400">当前端口服务更新中，请稍后刷新</div>';
+                }
+                return;
+            }
+            if (!resp.ok) throw new Error('加载失败');
+            const data = await resp.json();
+            _historyState.items = data.items || [];
+            _historyState.totalPages = data.total_pages || 1;
+            _updateHistoryCountPill(data.all_total || 0);
+            renderHistoryList(data);
+
+            // 若抽屉处于打开状态且有生成中的任务，5 秒后自动静默刷新
+            const hasProcessing = _historyState.items.some(it => it.status === 'processing');
+            if (_historyState.open && hasProcessing) {
+                _historyState.pollTimer = setTimeout(() => loadHistoryVideos(true), 5000);
+            }
+        } catch (e) {
+            if (!silent && container) {
+                container.innerHTML = '<div class="py-12 text-center text-xs text-red-500">加载历史记录失败，请点击右上角刷新重试</div>';
+            }
+        }
+    }
+
+    function _updateHistoryCountPill(total) {
+        const pill = document.getElementById('history-count-pill');
+        if (!pill) return;
+        if (total > 0) {
+            pill.textContent = total > 99 ? '99+' : String(total);
+            pill.classList.remove('hidden');
+        } else {
+            pill.classList.add('hidden');
+        }
+    }
+
+    function renderHistoryList(data) {
+        const container = document.getElementById('history-list-container');
+        const totalLabel = document.getElementById('history-total-label');
+        const pageInfo = document.getElementById('history-page-info');
+        const prevBtn = document.getElementById('history-prev-btn');
+        const nextBtn = document.getElementById('history-next-btn');
+
+        if (totalLabel) totalLabel.textContent = `共 ${data.total || 0} 个资产`;
+        if (pageInfo) pageInfo.textContent = `${data.page || 1} / ${data.total_pages || 1}`;
+        if (prevBtn) prevBtn.disabled = (data.page || 1) <= 1;
+        if (nextBtn) nextBtn.disabled = (data.page || 1) >= (data.total_pages || 1);
+
+        const items = data.items || [];
+        if (!items.length) {
+            const emptyHint = (_historyState.q || _historyState.mode !== 'all')
+                ? '没有找到匹配的视频记录'
+                : '暂无生成记录，上传 PPT 生成第一个视频吧';
+            container.innerHTML = `
+                <div class="py-16 text-center space-y-2">
+                    <div class="text-3xl opacity-60">🎬</div>
+                    <div class="text-xs text-gray-400">${emptyHint}</div>
+                </div>`;
+            return;
+        }
+
+        container.innerHTML = items.map((item, idx) => {
+            const m = _HISTORY_MODE_META[item.video_mode] || { label: item.video_mode || '视频', badge: 'bg-gray-700/80' };
+            const dur = _fmtDuration(item.duration);
+            const sizeText = item.status === 'processing' ? '合成中' : _fmtSize(item.file_size);
+            const timeText = _fmtTime(item.created_at);
+            const showVersion = (item.title_count > 1) || (item.version_no > 1);
+            const versionBadge = showVersion
+                ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-blue-50 text-blue-600 text-[10px] font-semibold shrink-0">v${item.version_no}</span>`
+                : '';
+
+            let statusHtml = '';
+            if (item.status === 'completed') {
+                statusHtml = item.file_exists
+                    ? '<span class="text-[11px] text-green-600 font-medium shrink-0">● 已完成</span>'
+                    : '<span class="text-[11px] text-amber-500 font-medium shrink-0">● 文件已归档</span>';
+            } else if (item.status === 'processing') {
+                statusHtml = '<span class="text-[11px] text-blue-600 font-medium shrink-0 animate-pulse">◌ 生成中</span>';
+            } else {
+                statusHtml = '<span class="text-[11px] text-red-500 font-medium shrink-0">● 失败</span>';
+            }
+
+            const thumbHtml = item.thumbnail_path
+                ? `<img src="${_escHtml(item.thumbnail_path)}" alt="" class="w-full h-full object-cover" onerror="this.style.display='none'">`
+                : `<span class="text-xl opacity-70">${item.status === 'completed' ? '🎬' : item.status === 'processing' ? '⏳' : '⚠️'}</span>`;
+
+            let actionsHtml = '';
+            if (item.status === 'completed' && item.file_exists) {
+                actionsHtml = `
+                    <div class="flex items-center gap-1.5 mt-2">
+                        <button type="button" onclick="playHistoryVideo(${idx})"
+                                class="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 transition-colors">
+                            ▶ 播放
+                        </button>
+                        <a href="${_escHtml(item.download_url)}"
+                           class="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-gray-700 text-xs hover:bg-gray-50 transition-colors">
+                            ⬇ 下载
+                        </a>
+                        <a href="${_escHtml(item.preview_url)}" target="_blank"
+                           class="px-2 py-1 rounded-lg text-xs text-gray-400 hover:text-blue-600 transition-colors">
+                            详情 ↗
+                        </a>
+                    </div>`;
+            } else if (item.status === 'processing') {
+                actionsHtml = '<div class="mt-2 text-[11px] text-gray-400">后台正在渲染，完成后自动可播放与下载</div>';
+            } else if (item.status === 'failed') {
+                actionsHtml = `<div class="mt-1.5 text-[11px] text-red-500 truncate" title="${_escHtml(item.error_msg)}">${_escHtml(item.error_msg || '生成异常')}</div>`;
+            } else {
+                actionsHtml = '<div class="mt-2 text-[11px] text-amber-600">本地视频文件不存在</div>';
+            }
+
+            return `
+                <div class="p-3 rounded-xl border border-gray-200 bg-white hover:border-blue-300 transition-all shadow-sm flex gap-3">
+                    <div class="relative w-28 h-[68px] shrink-0 rounded-lg bg-gradient-to-br from-slate-100 to-blue-50 border border-gray-200 flex items-center justify-center overflow-hidden">
+                        ${thumbHtml}
+                        <span class="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[10px] leading-none text-white ${m.badge}">${m.label}</span>
+                        ${dur ? `<span class="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/70 text-[10px] leading-none text-white tabular-nums">${dur}</span>` : ''}
+                    </div>
+                    <div class="flex-1 min-w-0">
+                        <div class="flex items-center justify-between gap-1.5">
+                            <div class="flex items-center min-w-0">
+                                <span class="text-xs font-bold text-gray-800 truncate" title="${_escHtml(item.title)}">${_escHtml(item.title)}</span>
+                                ${versionBadge}
+                            </div>
+                            ${statusHtml}
+                        </div>
+                        <div class="text-[11px] text-gray-400 mt-1 truncate">
+                            ${_escHtml(item.voice_name || '系统默认')} · ${sizeText} · ${timeText}
+                        </div>
+                        ${actionsHtml}
+                    </div>
+                </div>`;
+        }).join('');
+    }
+
+    // 搜索输入防抖
+    document.getElementById('history-search-input')?.addEventListener('input', (e) => {
+        clearTimeout(_historyState.searchTimer);
+        _historyState.searchTimer = setTimeout(() => {
+            _historyState.q = e.target.value.trim();
+            _historyState.page = 1;
+            loadHistoryVideos();
+        }, 260);
+    });
+
+    // ESC 关闭抽屉
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && _historyState.open) {
+            closeHistoryDrawer();
+        }
+    });
+
+    // 页面初始静默拉取总数（兼容旧后端：若 404 则静默隐藏入口按钮）
+    (async function initHistoryBadge() {
+        try {
+            const resp = await fetch('/api/videos?page=1&page_size=1');
+            if (resp.status === 404) {
+                document.getElementById('open-history-btn')?.classList.add('hidden');
+                return;
+            }
+            if (resp.ok) {
+                const data = await resp.json();
+                _updateHistoryCountPill(data.all_total || 0);
+            }
+        } catch (_) {}
+
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('drawer') === 'history') {
+            openHistoryDrawer();
+            history.replaceState(null, '', window.location.pathname);
+        }
+    })();
+</script>

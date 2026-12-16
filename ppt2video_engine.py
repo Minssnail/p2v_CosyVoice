@@ -7,6 +7,7 @@ os.environ.pop("https_proxy", None)
 
 import asyncio
 import subprocess
+import tempfile
 import win32com.client
 import pythoncom
 import shutil
@@ -25,11 +26,14 @@ except ImportError:
     AZURE_AVAILABLE = False
 
 # ================= ⚙️ 引擎配置 =================
-TTS_PROVIDER = "cosyvoice"  # 默认使用 cosyvoice
+TTS_PROVIDER = os.environ.get("TTS_PROVIDER", "cosyvoice").lower()
 
 # 从本地配置文件读取敏感信息（config_local.py 不纳入版本控制）
 try:
-    from config_local import AZURE_SPEECH_KEY, AZURE_SPEECH_REGION, COSYVOICE_SERVERS
+    from config_local import (
+        AZURE_SPEECH_KEY, AZURE_SPEECH_REGION, COSYVOICE_SERVERS,
+        DASHSCOPE_API_KEY, DASHSCOPE_MODEL
+    )
 except ImportError:
     print("[WARN] 未找到 config_local.py，请从 config_local.example.py 复制并填写实际配置")
     AZURE_SPEECH_KEY = ""
@@ -37,6 +41,33 @@ except ImportError:
     COSYVOICE_SERVERS = [
         {"host": "YOUR_GPU_SERVER_IP", "port_range": (9880, 9888)},
     ]
+    DASHSCOPE_API_KEY = ""
+    DASHSCOPE_MODEL = "cosyvoice-v3.5-plus"
+
+def _interleave_urls_by_host(urls):
+    """
+    按 Host IP 交错排列 URL，以优化物理负载均衡
+    输入: [A1, A2, A3, B1, B2]
+    输出: [A1, B1, A2, B2, A3]
+    """
+    from collections import defaultdict
+    from urllib.parse import urlparse
+    
+    by_host = defaultdict(list)
+    for url in urls:
+        parsed = urlparse(url)
+        host = parsed.hostname or (parsed.netloc.split(':')[0] if parsed.netloc else url.split('//')[-1].split(':')[0]) or "unknown"
+        by_host[host].append(url)
+        
+    hosts = sorted(list(by_host.keys()))
+    lists = [by_host[h] for h in hosts]
+    
+    interleaved = []
+    while any(lists):
+        for lst in lists:
+            if lst:
+                interleaved.append(lst.pop(0))
+    return interleaved
 
 # 自动发现所有可用实例（跨多台服务器）
 async def _discover_cosyvoice_instances():
@@ -82,12 +113,13 @@ async def _discover_cosyvoice_instances():
             timeout = aiohttp.ClientTimeout(total=10)  # 10秒超时
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 # 尝试访问健康检查端点或根路径
-                try:
-                    async with session.get(f"{url}/health") as resp:
-                        if resp.status == 200:
-                            return url, True
-                except:
-                    pass
+                for ep in [f"{url}/api/health", f"{url}/health"]:
+                    try:
+                        async with session.get(ep) as resp:
+                            if resp.status == 200:
+                                return url, True
+                    except:
+                        pass
 
                 # 如果/health不存在，尝试测试TTS端点是否响应
                 # 发送一个极短的测试请求
@@ -127,7 +159,7 @@ async def _discover_cosyvoice_instances():
 
     print(f"[CHECK] API健康检查完成: {len(api_alive)}/{len(tcp_alive)} 个实例可用")
 
-    return api_alive
+    return _interleave_urls_by_host(api_alive)
 
 # 同步版本的TCP扫描（用于快速预检）
 def _discover_cosyvoice_instances_tcp_only():
@@ -150,7 +182,7 @@ def _discover_cosyvoice_instances_tcp_only():
             except:
                 pass
 
-    return alive
+    return _interleave_urls_by_host(alive)
 
 # 并发数将在任务启动时根据实例数量动态调整
 # 原则：每个实例分配1个并发请求，充分利用所有实例
@@ -205,22 +237,253 @@ def clear_progress(session_id):
 def cleanup_folder(folder):
     if os.path.exists(folder): shutil.rmtree(folder, ignore_errors=True)
 
+
+# ─── 事后重合成支持 ───────────────────────────────────────────
+# 目的：换个数字人画面比例时，不必重新生成数字人（那是要花钱的云端调用），
+# 只用已有素材重跑"渲染+合成"即可。这里在清理临时目录前把必需素材留档。
+
+RECOMPOSE_DIR = os.path.join(BASE_DIR, 'static', 'outputs', 'recompose')
+
+
+def _save_recompose_manifest(session_id, output_video_path, slides_data,
+                             dh_results, dh_pages, video_mode, pip_layout):
+    """把重合成所需的素材与元信息留档到 static/outputs/recompose/<session_id>/。"""
+    sess_dir = os.path.join(RECOMPOSE_DIR, session_id)
+    img_dir = os.path.join(sess_dir, 'images')
+    aud_dir = os.path.join(sess_dir, 'audio')
+    for d in (img_dir, aud_dir):
+        os.makedirs(d, exist_ok=True)
+
+    pages = []
+    for idx, d in enumerate(slides_data):
+        img_dst = aud_dst = None
+        if d.get('img') and os.path.isfile(d['img']):
+            img_dst = os.path.join(img_dir, f"{idx + 1}.png")
+            shutil.copy2(d['img'], img_dst)
+        if d.get('aud') and os.path.isfile(d['aud']):
+            aud_dst = os.path.join(aud_dir, f"{idx + 1}.wav")
+            shutil.copy2(d['aud'], aud_dst)
+        dh = dh_results.get(idx) or {}
+        pages.append({
+            'index': idx,
+            'page_num': idx + 1,
+            'image': img_dst,
+            'audio': aud_dst,
+            # 数字人产物指向 heygen_work/，不随 temp_dir 清理而消失
+            'avatar_video': dh.get('video_path'),
+            'alpha_matte': dh.get('matte_path'),
+            'has_dh': bool(dh.get('video_path')),
+        })
+
+    manifest = {
+        'session_id': session_id,
+        'output': os.path.basename(output_video_path),
+        'video_mode': video_mode,
+        'dh_pages': dh_pages,
+        'pip_layout': pip_layout,
+        'created_at': _time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+        'pages': pages,
+    }
+    with open(os.path.join(sess_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    print(f"[OK] 重合成素材已留档: {sess_dir} ({len(pages)} 页)")
+    return manifest
+
+
+def recompose_with_layout(session_id, pip_layout, output_path=None):
+    """
+    用留档素材重新合成成片（同步执行，不涉及任何云端调用、不产生费用）。
+
+    Args:
+        session_id:  原任务的 session_id
+        pip_layout:  新的画中画布局（例如换了 height_ratio）
+        output_path: 输出路径，默认写成 <session>_r<比例>_output.mp4，
+                     不覆盖原片，方便用户对比后再决定用哪个
+
+    Returns:
+        输出文件的 basename
+
+    Raises:
+        FileNotFoundError: 素材已被清理或该任务本就没有数字人
+    """
+    sess_dir = os.path.join(RECOMPOSE_DIR, session_id)
+    mf_path = os.path.join(sess_dir, 'manifest.json')
+    if not os.path.isfile(mf_path):
+        raise FileNotFoundError(f"未找到该任务的重合成素材: {session_id}")
+    with open(mf_path, encoding='utf-8') as f:
+        manifest = json.load(f)
+
+    from digital_human import composite_pip
+    work = os.path.join(sess_dir, '_work')
+    cleanup_folder(work)
+    os.makedirs(work, exist_ok=True)
+
+    video_mode = manifest.get('video_mode', 'presenter')
+    seg_paths = []
+
+    async def _render_all():
+        for p in manifest['pages']:
+            if not p.get('image') or not p.get('audio'):
+                continue
+            if not (os.path.isfile(p['image']) and os.path.isfile(p['audio'])):
+                continue
+            seg = os.path.join(work, f"seg_{p['page_num']}.mp4")
+            if p.get('has_dh') and os.path.isfile(p.get('avatar_video') or '') \
+                               and os.path.isfile(p.get('alpha_matte') or ''):
+                # 数字人页：先渲演播室底层，再按新布局叠加数字人
+                studio = os.path.join(work, f"studio_{p['page_num']}.mp4")
+                await render_slide_video(p['image'], p['audio'], studio, video_mode="studio")
+                if os.path.exists(studio):
+                    composite_pip(ppt_image=None,
+                                  avatar_video=p['avatar_video'],
+                                  alpha_matte=p['alpha_matte'],
+                                  audio_path=p['audio'],
+                                  output_path=seg,
+                                  layout=pip_layout,
+                                  base_video=studio)
+                    os.remove(studio)
+            else:
+                # 非数字人页：布局变化与它无关，按原模式重渲即可
+                mode = "studio" if video_mode == "presenter" else video_mode
+                await render_slide_video(p['image'], p['audio'], seg, video_mode=mode)
+            if os.path.exists(seg):
+                seg_paths.append(seg)
+
+    asyncio.run(_render_all())
+    if not seg_paths:
+        raise FileNotFoundError("没有可用于重合成的页面素材")
+
+    if not output_path:
+        ratio = (pip_layout or {}).get('height_ratio')
+        tag = f"r{int(round(float(ratio) * 100))}" if ratio else "recomposed"
+        output_path = os.path.join(
+            os.path.dirname(os.path.join(BASE_DIR, 'static', 'outputs', 'x')),
+            f"{session_id}_{tag}_output.mp4")
+
+    list_path = os.path.join(work, 'list.txt')
+    with open(list_path, 'w', encoding='utf-8') as f:
+        for v in seg_paths:
+            f.write(f"file '{os.path.abspath(v).replace(os.sep, '/')}'\n")
+    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "concat", "-safe", "0", "-i", list_path,
+                    "-c", "copy", output_path])
+    cleanup_folder(work)
+    print(f"[OK] 重合成完成: {output_path}")
+    return os.path.basename(output_path)
+
+def validate_pptx_package(pptx_path):
+    """上传预检：校验 pptx 包结构，返回 (是否可用, 错误说明)。"""
+    import zipfile
+    try:
+        zf = zipfile.ZipFile(pptx_path)
+    except zipfile.BadZipFile:
+        return False, "文件不是有效的 PPTX (ZIP) 包"
+    except Exception as e:
+        return False, f"文件无法读取: {e}"
+    with zf:
+        names = zf.namelist()
+        if "[Content_Types].xml" not in names:
+            return False, "文件缺少 [Content_Types].xml，不是有效的 PPTX"
+        if "ppt/presentation.xml" not in names:
+            return False, "文件缺少 ppt/presentation.xml，不是有效的 PPTX"
+        # 嵌套子包特征：ppt/ 树内再次出现 ppt/ 子树，即生成工具把另一套
+        # 演示文稿部件塞进了包内（真实案例：ppt/cover/ppt/slideLayouts/...）。
+        # PowerPoint 会拒绝打开这类文件，GUI 弹"内容有问题"修复框，
+        # COM 直接 E_FAIL 或返回 0 页。
+        nested = [n for n in names
+                  if n.startswith("ppt/") and ("ppt/" in n[4:] or n.endswith("/[Content_Types].xml"))]
+        if nested:
+            return False, ("文件包结构异常（内含嵌套子包），PowerPoint 无法打开。"
+                           "请用 PowerPoint/WPS 打开该文件并另存为新的 PPTX 后重新上传")
+    return True, ""
+
+
+def _find_libreoffice():
+    """定位 soffice.exe，找不到返回 None"""
+    candidates = [
+        r"E:\Libreoffice\program\soffice.exe",  # 本机实际安装路径
+        os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'),
+                     'LibreOffice', 'program', 'soffice.exe'),
+        os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+                     'LibreOffice', 'program', 'soffice.exe'),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return shutil.which('soffice')
+
+
+def _ppt_to_images_libreoffice(pptx_path, output_dir):
+    """PowerPoint COM 打不开时的兜底：LibreOffice 转 PDF，再用 PyMuPDF 逐页出图。
+    返回是否成功导出（至少 1 张）。"""
+    soffice = _find_libreoffice()
+    if not soffice:
+        print("[WARN] [PPT] 未找到 LibreOffice，跳过 fallback")
+        return False
+    try:
+        import pymupdf as _pdf
+    except ImportError:
+        try:
+            import fitz as _pdf  # PyMuPDF 旧版别名
+        except ImportError:
+            print("[WARN] [PPT] 未安装 PyMuPDF，LibreOffice fallback 不可用（pip install pymupdf）")
+            return False
+
+    work = tempfile.mkdtemp(prefix="lo_convert_")
+    try:
+        r = subprocess.run(
+            [soffice, "--headless", "--convert-to", "pdf", "--outdir", work, pptx_path],
+            capture_output=True, timeout=240)
+        pdfs = [f for f in os.listdir(work) if f.lower().endswith('.pdf')]
+        if not pdfs:
+            print(f"[WARN] [PPT] LibreOffice 转换未产出 PDF: {r.stderr.decode('utf-8', 'ignore')[:200]}")
+            return False
+        doc = _pdf.open(os.path.join(work, pdfs[0]))
+        exported = 0
+        for i, page in enumerate(doc):
+            # 等比缩放到宽度 1920（与 PowerPoint 导出分辨率一致，高度随幻灯片比例）
+            zoom = 1920 / page.rect.width
+            pix = page.get_pixmap(matrix=_pdf.Matrix(zoom, zoom))
+            pix.save(os.path.join(output_dir, f"{i + 1}.png"))
+            exported += 1
+        print(f"[OK] [PPT] LibreOffice fallback 导出 {exported} 张图片")
+        return exported > 0
+    except Exception as e:
+        print(f"[WARN] [PPT] LibreOffice fallback 失败: {type(e).__name__}: {e}")
+        return False
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def ppt_to_images(pptx_path, output_dir):
     pptx_abs_path = os.path.abspath(pptx_path)
     output_abs_dir = os.path.abspath(output_dir)
     if not os.path.exists(output_abs_dir): os.makedirs(output_abs_dir)
     pythoncom.CoInitialize()
     powerpoint = None
+    presentation = None
     try:
         powerpoint = win32com.client.Dispatch("PowerPoint.Application")
         presentation = powerpoint.Presentations.Open(pptx_abs_path, ReadOnly=True, WithWindow=False)
+        slide_count = presentation.Slides.Count
         for i, slide in enumerate(presentation.Slides):
             image_filename = os.path.join(output_abs_dir, f"{i+1}.png")
             slide.Export(image_filename, "PNG", 1920, 1080)
-        presentation.Close()
+        exported = len([f for f in os.listdir(output_abs_dir) if f.endswith('.png')])
+        if exported == 0:
+            # 能打开但 0 页导出：包结构异常的另一种表现，继续跑会在渲染阶段才诡异失败
+            print(f"[ERROR] [PPT] PowerPoint 打开成功但导出 0 张图片 (Slides.Count={slide_count})，文件包结构异常: {os.path.basename(pptx_path)}")
+            return False
+        if exported < slide_count:
+            print(f"[WARN] [PPT] 仅导出 {exported}/{slide_count} 张图片: {os.path.basename(pptx_path)}")
         return True
-    except Exception: return False
+    except Exception as e:
+        print(f"[ERROR] [PPT] PowerPoint 解析失败: {type(e).__name__}: {e}")
+        return False
     finally:
+        if presentation:
+            try: presentation.Close()
+            except: pass
         if powerpoint:
             try: powerpoint.Quit()
             except: pass
@@ -279,9 +542,10 @@ async def _verify_speaker_on_all_instances(speaker_id, api_urls):
         return True
 
 
-async def _register_zero_shot_speaker(session_id, prompt_wav, prompt_text, api_urls=None):
+async def _register_zero_shot_speaker(session_id, prompt_wav, prompt_text, api_urls=None, speaker_id=None):
     """在所有 CosyVoice 实例上预注册零样本音色（使用aiohttp异步优化）"""
-    speaker_id = f"p2v_{session_id}"
+    if not speaker_id:
+        speaker_id = f"p2v_{session_id}"
     success_count = 0
 
     # 使用传入的实例列表，如果没有则使用全局变量
@@ -360,17 +624,22 @@ def _split_long_text(text, max_length=200):
     current_segment = ""
 
     # 按字符遍历文本
-    for char in text:
+    for idx, char in enumerate(text):
         current_segment += char
 
+        # 排除小数点（如 3.0 / 0.81%）与省略号（...），不作为句末断句点
+        is_non_sentence_dot = (
+            char == '.' and (
+                (0 < idx < len(text) - 1 and text[idx - 1].isdigit() and text[idx + 1].isdigit())
+                or (idx > 0 and text[idx - 1] == '.')
+                or (idx + 1 < len(text) and text[idx + 1] == '.')
+            )
+        )
+
         # 遇到句子结束符号且当前段达到一定长度，考虑分段
-        if char in sentence_endings and len(current_segment) >= 50:
-            # 如果当前段接近 max_length，或者后面还有较长内容，就切分
+        if char in sentence_endings and not is_non_sentence_dot and len(current_segment) >= 50:
+            # 如果当前段接近 max_length，就切分
             if len(current_segment) >= max_length * 0.8:
-                segments.append(current_segment.strip())
-                current_segment = ""
-            elif len(current_segment) >= max_length:
-                # 强制切分（避免单个句子过长）
                 segments.append(current_segment.strip())
                 current_segment = ""
 
@@ -378,12 +647,23 @@ def _split_long_text(text, max_length=200):
     if current_segment.strip():
         segments.append(current_segment.strip())
 
-    # 如果只有一段且超过 max_length，按字符强制切分
-    if len(segments) == 1 and len(segments[0]) > max_length:
-        long_text = segments[0]
-        segments = []
-        for i in range(0, len(long_text), max_length):
-            segments.append(long_text[i:i + max_length])
+    # 对仍超过 max_length 的分段，优先按逗号/顿号/冒号切分，避免硬劈半个词
+    comma_breaks = ('，', ',', '、', '：', ':')
+    refined = []
+    for seg in segments:
+        while len(seg) > max_length:
+            cut_pos = -1
+            for pos in range(max_length, max(max_length // 3, 20) - 1, -1):
+                if seg[pos - 1] in comma_breaks:
+                    cut_pos = pos
+                    break
+            if cut_pos == -1:
+                cut_pos = max_length
+            refined.append(seg[:cut_pos].strip())
+            seg = seg[cut_pos:].strip()
+        if seg:
+            refined.append(seg)
+    segments = refined
 
     # 🔧 修复：合并过短的尾部分段（<10个有效字符），避免CosyVoice返回500
     MIN_SEGMENT_LENGTH = 10
@@ -679,6 +959,97 @@ async def _generate_single_segment(text, output_file, voice_name, prompt_wav, pr
 
     return False
 
+import threading
+# 全局线程安全信号量，限制所有并发任务和多用户环境下对阿里云百炼 API 的总并发数为 2，彻底杜绝限流报错
+_dashscope_global_semaphore = threading.Semaphore(2)
+# 全局线程安全迁移锁，限制多用户或多任务并发时对同一个本地音色进行重复的云端上传克隆
+_migration_lock = threading.Lock()
+
+async def _generate_dashscope(text, output_file, voice_id):
+    """
+    调用阿里云百炼 (DashScope) API 进行语音合成（运行在线程池中防阻塞，带自动指数退避重试功能）
+    """
+    import asyncio
+    import re
+
+    # 🧹 鲁棒的文本清洗：过滤非法 Unicode 替换符、控制字符和非 BMP 字符 (如 Emoji)，全面保障 cosyvoice 引擎稳定性
+    if text:
+        text = text.replace('\uFFFD', '')
+        text = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', text)
+        text = "".join(c for c in text if ord(c) <= 0xFFFF)
+        text = re.sub(r'\s+', ' ', text).strip()
+
+    if not text:
+        print("[WARN] 文本在清洗后为空，跳过 DashScope 合成并将生成 1 秒静音占位音频。")
+        try:
+            # 写入一个最简 16kHz Mono 16-bit WAV 静音文件 (44字节头部 + 32000字节静音数据 = 1秒)
+            with open(output_file, 'wb') as f:
+                f.write(b'RIFF\x24\x7d\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x7d\x00\x00' + b'\x00' * 32000)
+            return True
+        except Exception as ex:
+            print(f"[ERROR] 生成静音占位音频失败: {ex}")
+            return False
+
+    loop = asyncio.get_event_loop()
+    
+    def _sync_call():
+        import dashscope
+        import time
+        import random
+        from dashscope.audio.tts_v2 import SpeechSynthesizer
+        
+        # 确保 API key 已设置
+        dashscope.api_key = DASHSCOPE_API_KEY
+        
+        model_name = DASHSCOPE_MODEL or "cosyvoice-v3.5-plus"
+        target_voice = voice_id or "rap"  # 兜底默认音色
+        
+        max_attempts = 5
+        base_delay = 1.0  # 初始延迟时间 (秒)
+        
+        # 使用全局线程安全信号量进行并发排队限制，保障多用户并发时的系统稳定性
+        with _dashscope_global_semaphore:
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    synthesizer = SpeechSynthesizer(model=model_name, voice=target_voice)
+                    audio_data = synthesizer.call(text)
+                    
+                    if not audio_data:
+                        raise ValueError("阿里云百炼语音合成返回空数据，请检查 API Key、模型名称或 Voice ID 是否正确。")
+                        
+                    with open(output_file, 'wb') as f:
+                        f.write(audio_data)
+                    return True
+                    
+                except Exception as e:
+                    err_msg = str(e)
+                    # 判断是否是限流错误
+                    is_throttled = "RateQuota" in err_msg or "rate limit" in err_msg.lower() or "too many requests" in err_msg.lower()
+                    # 判断是否是服务端引擎临时性错误（418 引擎错误、530 并发冲突、WebSocket 断连等）
+                    _engine_error_keywords = ["418", "530", "TaskFailed", "websocket closed", "Engine return error",
+                                              "connection", "TimeoutError", "start speech synthesizer failed"]
+                    is_engine_error = any(kw.lower() in err_msg.lower() for kw in _engine_error_keywords)
+                    
+                    if (is_throttled or is_engine_error) and attempt < max_attempts:
+                        # 引擎错误使用更长的基础延迟（平台级波动需要更多恢复时间）
+                        err_base_delay = 2.0 if is_engine_error else base_delay
+                        sleep_time = err_base_delay * (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
+                        if is_throttled:
+                            print(f"[WARN] 阿里云百炼合成限流 (Rate Limit)，正在进行第 {attempt}/{max_attempts} 次重试，等待 {sleep_time:.2f} 秒...")
+                        else:
+                            print(f"[WARN] 阿里云百炼引擎临时错误: {err_msg[:120]}，正在进行第 {attempt}/{max_attempts} 次重试，等待 {sleep_time:.2f} 秒...")
+                        time.sleep(sleep_time)
+                    else:
+                        # 如果不是可重试错误，或者已经达到最大尝试次数，则抛出异常
+                        raise e
+            return False
+        
+    try:
+        return await loop.run_in_executor(None, _sync_call)
+    except Exception as e:
+        print(f"[ERROR] 阿里云百炼语音合成失败: {e}")
+        return False
+
 async def text_to_speech_wrapper(text, output_file, semaphore, voice_name,
                                   prompt_wav=None, prompt_text="",
                                   registered_spk_id=None, api_url=None, page_num=None, api_urls=None):
@@ -692,6 +1063,9 @@ async def text_to_speech_wrapper(text, output_file, semaphore, voice_name,
         if is_neural_voice:
             # Edge TTS 格式（如 zh-CN-XiaoxiaoNeural）→ 走 Edge TTS
             result = await _generate_edge(text, output_file, voice_name)
+        elif TTS_PROVIDER == "dashscope":
+            voice_id = registered_spk_id or voice_name
+            result = await _generate_dashscope(text, output_file, voice_id)
         elif TTS_PROVIDER == "cosyvoice":
             result = await _generate_cosyvoice(text, output_file, voice_name,
                                                prompt_wav, prompt_text,
@@ -701,7 +1075,7 @@ async def text_to_speech_wrapper(text, output_file, semaphore, voice_name,
         else:
             result = await _generate_edge(text, output_file, voice_name)
         elapsed = _time.time() - t0
-        server_tag = api_url.split(':')[-1] if api_url else ''
+        server_tag = api_url.split(':')[-1] if api_url else 'cloud'
         status = "[OK]" if result else "[ERROR]"
         # 4. 显示进度详情：显示页码
         page_info = f"第{page_num}页" if page_num else "N/A"
@@ -784,31 +1158,48 @@ async def render_slide_video(img_path, audio_path, output_video_path, video_mode
         return None
 
 # --- 主任务 (带进度回调) ---
-async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name, video_mode, session_id):
+async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name, video_mode, session_id,
+                              dh_pages=None, digital_human_photo=None, pose_assignments=None,
+                              dh_provider='echomimic', pip_layout=None, dh_engine=None, dh_expressiveness=None):
     total_slides = 0
 
-    # 动态发现可用实例（包含真实API测试）
-    COSYVOICE_API_URLS = await _discover_cosyvoice_instances()
+    # 动态选择语音引擎与实例设置
+    if TTS_PROVIDER == "dashscope":
+        COSYVOICE_API_URLS = []
+        # 🔧 设为 1：阿里云百炼 CosyVoice 声音复刻服务对同个自定义 Voice ID 的并发有严格限制
+        # 设置单任务内单并发顺序请求，彻底规避 [cosyvoice]Engine return error code: 530 并发冲突错误
+        max_tts_concurrent = 1
+        print(f"[TASK] ═════════════════════════════════════════")
+        print(f"[TASK] 阿里云百炼 (DashScope) 声音复刻模式")
+        print(f"[TASK] 并发数限制: {max_tts_concurrent} (顺序流式合成)")
+        print(f"[TASK] ═════════════════════════════════════════")
+    else:
+        # 动态发现可用实例（包含真实API测试）
+        COSYVOICE_API_URLS = await _discover_cosyvoice_instances()
 
-    # 根据实例数量动态调整并发数
-    # 原则：每个实例分配1个并发请求，充分利用所有实例
-    instance_count = len(COSYVOICE_API_URLS)
-    max_tts_concurrent = max(instance_count, 1)  # 至少为1
+        # 根据实例数量动态调整并发数
+        # 原则：每个实例分配1个并发请求，充分利用所有实例
+        instance_count = len(COSYVOICE_API_URLS)
+        max_tts_concurrent = max(instance_count, 1)  # 至少为1
 
-    print(f"[TASK] ═════════════════════════════════════════")
-    print(f"[TASK] CosyVoice 多实例并发模式")
-    print(f"[TASK] 最终可用实例: {instance_count} 个")
-    print(f"[TASK] 实例列表: {COSYVOICE_API_URLS}")
-    print(f"[TASK] 客户端并发: {max_tts_concurrent} (每个实例1并发)")
-    print(f"[TASK] ═════════════════════════════════════════")
+        print(f"[TASK] ═════════════════════════════════════════")
+        print(f"[TASK] CosyVoice 多实例并发模式")
+        print(f"[TASK] 最终可用实例: {instance_count} 个")
+        print(f"[TASK] 实例列表: {COSYVOICE_API_URLS}")
+        print(f"[TASK] 客户端并发: {max_tts_concurrent} (每个实例1并发)")
+        print(f"[TASK] ═════════════════════════════════════════")
 
     # ── 阶段 1：解析 PPT ──
     update_progress(session_id, "parse", 0, 0, "正在解析 PPT 提取幻灯片...")
     img_dir, vid_dir = os.path.join(temp_dir, "images"), os.path.join(temp_dir, "videos")
     if not os.path.exists(vid_dir): os.makedirs(vid_dir)
     if not ppt_to_images(ppt_path, img_dir):
-        update_progress(session_id, "error", done=True, success=False, detail="PPT 解析失败")
-        return False
+        print(f"[WARN] [PPT] PowerPoint 转换失败，尝试 LibreOffice fallback: {os.path.basename(ppt_path)}")
+        if not _ppt_to_images_libreoffice(ppt_path, img_dir):
+            print(f"[ERROR] [PPT] PPT 转图片失败，任务终止: {os.path.basename(ppt_path)}")
+            update_progress(session_id, "error", done=True, success=False,
+                            detail="PPT 解析失败：文件格式异常，请用 PowerPoint/WPS 打开后另存为新 PPTX 重新上传")
+            return False
 
     prs = Presentation(ppt_path)
     tts_tasks, slides_data = [], []
@@ -822,25 +1213,107 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     # 🆕 检查是否使用已保存的用户音色
     registered_spk_id = voice_name.get("registered_speaker_id") if isinstance(voice_name, dict) else None
 
-    if not registered_spk_id and real_voice_name == "zero_shot" and prompt_wav:
-        # 临时克隆模式：需要预注册到所有动态发现的实例
-        update_progress(session_id, "parse", 0, 0, "正在预注册教师音色...")
-        registered_spk_id = await _register_zero_shot_speaker(session_id, prompt_wav, prompt_text, COSYVOICE_API_URLS)
+    if TTS_PROVIDER == "dashscope":
+        if registered_spk_id and registered_spk_id.startswith('u'):
+            import db
+            # 1. 尝试从数据库获取已有的云端映射 Voice ID
+            mapped_id = db.get_dashscope_voice_id(registered_spk_id)
+            if mapped_id:
+                print(f"[DASH_MIGRATE] 音色 {registered_spk_id} 已映射云端 ID: {mapped_id}，秒级复用")
+                registered_spk_id = mapped_id
+            else:
+                # 2. 未映射，获取全局线程锁，开启 Double-Checked Locking 并发保护
+                with _migration_lock:
+                    mapped_id = db.get_dashscope_voice_id(registered_spk_id)
+                    if mapped_id:
+                        print(f"[DASH_MIGRATE] 双重检查：音色 {registered_spk_id} 已由排队前序任务成功克隆: {mapped_id}")
+                        registered_spk_id = mapped_id
+                    else:
+                        local_wav_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "uploads", f"voice_{registered_spk_id}_std.wav")
+                        if os.path.exists(local_wav_path):
+                            import requests
+                            print(f"[DASH_MIGRATE] 检测到本地音色 {registered_spk_id}，开启自动云端迁移...")
+                            update_progress(session_id, "parse", 0, 0, "检测到本地音色，正在自动迁移注册至云端...")
+                            
+                            # 1. 上传至 tmpfile.link
+                            url = "https://tmpfile.link/api/upload"
+                            dl_url = None
+                            try:
+                                with open(local_wav_path, "rb") as f:
+                                    files = {"file": f}
+                                    r = requests.post(url, files=files, timeout=30)
+                                    r.raise_for_status()
+                                    res = r.json()
+                                    dl_url = res.get("downloadLink")
+                            except Exception as e:
+                                print(f"[DASH_MIGRATE] 自动迁移文件上传失败: {e}")
+                            
+                            # 2. 注册到百炼云端并更新数据库映射映射 (保留本地 ID，仅记录 dashscope_voice_id)
+                            if dl_url:
+                                try:
+                                    from dashscope.audio.tts_v2 import VoiceEnrollmentService
+                                    import dashscope
+                                    dashscope.api_key = DASHSCOPE_API_KEY
+                                    service = VoiceEnrollmentService()
+                                    
+                                    model = DASHSCOPE_MODEL or "cosyvoice-v3.5-plus"
+                                    print(f"[DASH_MIGRATE] 正在将音色自动注册到阿里云百炼 ({model})...")
+                                    
+                                    created_voice_id = service.create_voice(
+                                        target_model=model,
+                                        prefix="p2v",
+                                        url=dl_url
+                                    )
+                                    print(f"[DASH_MIGRATE] 阿里云百炼注册成功! 新 Voice ID: {created_voice_id}")
+                                    
+                                    # 关联数据库映射
+                                    db.update_dashscope_voice_id(registered_spk_id, created_voice_id)
+                                    
+                                    # 替换会话变量
+                                    registered_spk_id = created_voice_id
+                                    
+                                except Exception as e:
+                                    print(f"[DASH_MIGRATE] 阿里云百炼注册失败: {e}")
+                        else:
+                            print(f"[DASH_MIGRATE] 自动迁移失败：未找到本地 WAV 文件 {local_wav_path}")
 
-    # 🔧 重要：如果使用已保存的音色ID，需要确保它在所有实例上都存在
-    # 因为新实例（如118服务器的实例）可能没有这个音色
-    if registered_spk_id:
-        # 验证音色是否在所有实例上可用
-        is_available = await _verify_speaker_on_all_instances(registered_spk_id, COSYVOICE_API_URLS)
+    if TTS_PROVIDER != "dashscope":
+        if not registered_spk_id and real_voice_name == "zero_shot" and prompt_wav:
+            # 临时克隆模式：需要预注册到所有动态发现的实例
+            update_progress(session_id, "parse", 0, 0, "正在预注册教师音色...")
+            registered_spk_id = await _register_zero_shot_speaker(session_id, prompt_wav, prompt_text, COSYVOICE_API_URLS)
 
-        # 如果不可用且有原始音频文件，重新分发到所有实例
-        if not is_available and prompt_wav:
-            print(f"[SYNC] 音色 {registered_spk_id} 不在所有实例上，正在同步...")
-            await _register_zero_shot_speaker(session_id, prompt_wav, prompt_text, COSYVOICE_API_URLS)
-            print(f"[SYNC] 音色同步完成")
-        elif not is_available and not prompt_wav:
-            print(f"[WARN] 音色 {registered_spk_id} 不在所有实例上，且缺少原始音频文件，部分实例可能失败")
-            print(f"[WARN] 建议重新上传音频文件以确保一致性")
+        # 🔧 重要：如果使用已保存的音色ID，需要确保它在所有实例上都存在
+        # 因为新实例（如118服务器的实例）可能没有这个音色
+        if registered_spk_id:
+            # 验证音色是否在所有实例上可用
+            is_available = await _verify_speaker_on_all_instances(registered_spk_id, COSYVOICE_API_URLS)
+
+            # 如果不可用且有原始音频文件，重新分发到所有实例
+            if not is_available and prompt_wav:
+                print(f"[SYNC] 音色 {registered_spk_id} 不在所有实例上，正在同步...")
+                await _register_zero_shot_speaker(session_id, prompt_wav, prompt_text, COSYVOICE_API_URLS, speaker_id=registered_spk_id)
+                print(f"[SYNC] 音色同步完成")
+            elif not is_available and not prompt_wav:
+                # 🆕 自动多实例同步逻辑：尝试载入本地归档音频进行秒级同步
+                if registered_spk_id.startswith('u'):
+                    local_wav_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "uploads", f"voice_{registered_spk_id}_std.wav")
+                    if os.path.exists(local_wav_path):
+                        import db
+                        voice_rec = db.get_voice_by_only_speaker_id(registered_spk_id)
+                        db_prompt_text = voice_rec.get("prompt_text", "") if voice_rec else ""
+                        
+                        print(f"[SYNC] 检测到本地音色 {registered_spk_id} 在部分实例上缺失，正在启动自动同步注册流程...")
+                        update_progress(session_id, "parse", 0, 0, "正在同步音色到新实例...")
+                        
+                        # 重新分发注册到所有实例
+                        await _register_zero_shot_speaker(session_id, local_wav_path, db_prompt_text, COSYVOICE_API_URLS, speaker_id=registered_spk_id)
+                        print(f"[SYNC] 音色 {registered_spk_id} 已成功同步至所有本地可用实例！")
+                        is_available = True
+                
+                if not is_available:
+                    print(f"[WARN] 音色 {registered_spk_id} 不在所有实例上，且缺少原始音频文件，部分实例可能失败")
+                    print(f"[WARN] 建议重新上传音频文件以确保一致性")
 
     print(f"[ENGINE] [Engine] 开始处理 | 模式: {video_mode} | 音色: {real_voice_name}" +
           (f" | speaker_id: {registered_spk_id}" if registered_spk_id else ""))
@@ -858,199 +1331,375 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     total_slides = len(slides_data)
     update_progress(session_id, "parse", total_slides, total_slides, f"解析完毕, 共 {total_slides} 页幻灯片")
 
-    # ── 阶段 2：语音合成（按分段并发，而非按页） ──
+    # ── 阶段 2：语音合成 ──
     tts_done = 0
     tts_total_start = _time.time()
-    num_servers = len(COSYVOICE_API_URLS)
+    num_servers = len(COSYVOICE_API_URLS) if TTS_PROVIDER != "dashscope" else 1
+    tts_failed = []
 
     # 收集需要合成的页面
     tts_items = [(i, d) for i, d in enumerate(slides_data) if d["notes"]]
     tts_need = len(tts_items)
 
     if tts_items:
-        update_progress(session_id, "tts", 0, total_slides,
-                        f"正在合成语音，共 {tts_need} 页...")
+        if TTS_PROVIDER == "dashscope":
+            update_progress(session_id, "tts", 0, total_slides,
+                            f"正在使用阿里云百炼合成语音，共 {tts_need} 页...")
 
-        # 🆕 第一步：预分段，收集所有分段任务
-        MAX_SEGMENT_LENGTH = 200  # 每段最大字符数
-        all_segments = []  # (page_idx, page_num, segment_idx, segment_text)
-        for idx, d in tts_items:
-            text = d["notes"]
-            segments = _split_long_text(text, MAX_SEGMENT_LENGTH)
-            page_num = idx + 1
-            for seg_idx, seg_text in enumerate(segments):
-                all_segments.append((idx, page_num, seg_idx, seg_text, d))
-
-        total_segments = len(all_segments)
-        print(f"[TTS] 预分段完成: {tts_need}页 → {total_segments}段")
-
-        # 🔧 第二步：按分段并发（始终保持 max_concurrent 个分段在处理）
-        max_concurrent = num_servers  # 并发数 = 实例数
-        segment_semaphore = asyncio.Semaphore(max_concurrent)
-
-        tts_failed = []  # 记录失败的页
-        completed_pages = set()  # 记录已完成的页
-
-        async def _do_segment_tts(page_idx, page_num, seg_idx, seg_text, slide_data):
-            """处理单个分段（带故障转移）"""
-            nonlocal tts_done
-
-            async with segment_semaphore:
-                # 生成分段音频临时文件
-                temp_dir = os.path.dirname(slide_data["aud"])
-                seg_file = os.path.join(temp_dir, f"seg_p{page_num}_s{seg_idx}.wav")
-
-                seg_page_info = f"第{page_num}页-段{seg_idx+1}"
-
-                # 🌟 改进：使用全局轮询计数器，确保任务均匀分布到所有实例
-                # 问题：之前的哈希算法 (page_idx * 10 + seg_idx) % 5 导致所有任务都落到第一个实例
-                # 解决：使用全局计数器实现真正的轮询（Round-Robin）
-                global _tts_round_robin_counter
-                try:
-                    _tts_round_robin_counter
-                except NameError:
-                    _tts_round_robin_counter = 0
-
-                # 使用全局计数器获取下一个实例索引（确保均匀分布）
-                list_len = len(COSYVOICE_API_URLS)
-                primary_idx = _tts_round_robin_counter % list_len
-                _tts_round_robin_counter += 1
-
-                # 构建轮询队列：[当前选中的实例, 其他实例按顺序]
-                rotated_urls = [COSYVOICE_API_URLS[primary_idx]] + \
-                               [COSYVOICE_API_URLS[i] for i in range(list_len) if i != primary_idx]
-
-                # 🔧 Neural 音色（Edge TTS）直接走 Edge TTS，不走 CosyVoice
-                is_neural = isinstance(real_voice_name, str) and "Neural" in real_voice_name
-                if is_neural:
-                    print(f"[SEND] {seg_page_info} -> Edge TTS ({real_voice_name})")
-                    result = await _generate_edge(seg_text, seg_file, real_voice_name)
+            async def _do_slide_tts(page_idx, page_num, d):
+                nonlocal tts_done
+                async with tts_semaphore:
+                    voice_id = registered_spk_id or real_voice_name
+                    t_start = _time.time()
+                    text_len = len(d["notes"])
+                    
+                    if text_len <= 800:
+                        # 800字以内，直接整页一次性提交，音色极致流畅且省并发
+                        print(f"[SEND] [DashScope] 第{page_num}页 -> 百炼云端合成 ({DASHSCOPE_MODEL}) | {text_len}字")
+                        result = await _generate_dashscope(d["notes"], d["aud"], voice_id)
+                    else:
+                        # 超过800字，为防止阿里云百炼单次1000字限值报错，进行智能分段合成后合并
+                        print(f"[SPLIT] [DashScope] 第{page_num}页文本过长 ({text_len}字) -> 进行智能分段...")
+                        segments = _split_long_text(d["notes"], max_length=500)
+                        temp_dir = os.path.dirname(d["aud"])
+                        seg_files = []
+                        seg_results = []
+                        
+                        for s_idx, seg_text in enumerate(segments):
+                            seg_file = os.path.join(temp_dir, f"seg_p{page_num}_s{s_idx}.wav")
+                            seg_files.append(seg_file)
+                            print(f"[SEND] [DashScope] 第{page_num}页-分段{s_idx+1}/{len(segments)} ({len(seg_text)}字)")
+                            seg_res = await _generate_dashscope(seg_text, seg_file, voice_id)
+                            seg_results.append(seg_res)
+                        
+                        if all(seg_results):
+                            # 使用 ffmpeg 合并
+                            list_file = os.path.join(temp_dir, f"merge_dashscope_p{page_num}.txt")
+                            with open(list_file, "w", encoding="utf-8") as lf:
+                                for sf in seg_files:
+                                    lf.write(f"file '{os.path.abspath(sf).replace(os.sep, '/')}'\n")
+                            
+                            cmd = [
+                                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                                "-f", "concat", "-safe", "0", "-i", list_file,
+                                d["aud"]
+                            ]
+                            try:
+                                process = await asyncio.create_subprocess_exec(*cmd,
+                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                                await process.communicate()
+                                result = (process.returncode == 0)
+                                # 清理临时文件
+                                for sf in seg_files:
+                                    if os.path.exists(sf): os.remove(sf)
+                                if os.path.exists(list_file): os.remove(list_file)
+                            except Exception as e:
+                                print(f"[ERROR] [DashScope] 合并大文本分段失败: {e}")
+                                result = False
+                        else:
+                            result = False
+                            # 清理已生成的临时分段文件
+                            for sf in seg_files:
+                                if os.path.exists(sf): os.remove(sf)
+                    
+                    t_elapsed = _time.time() - t_start
+                    
                     if result:
-                        return page_idx, page_num, seg_idx, seg_file, True
-                    print(f"[FAIL] {seg_page_info} Edge TTS 失败")
+                         tts_done += 1
+                         update_progress(session_id, "tts", tts_done, total_slides,
+                                         f"已完成 {tts_done}/{tts_need} 页语音合成")
+                         print(f"  [OK] [TTS] 第{page_num}页 | {os.path.basename(d['aud'])} | {t_elapsed:.1f}s | {text_len}字")
+                    else:
+                         print(f"  [ERROR] [TTS] 第{page_num}页合成失败")
+                         if page_num not in tts_failed:
+                             tts_failed.append(page_num)
+
+            # 并发执行所有页面的合成任务（信号量限制最大并发）
+            tasks = [_do_slide_tts(idx, idx + 1, d) for idx, d in tts_items]
+            await asyncio.gather(*tasks)
+
+            if tts_failed:
+                update_progress(session_id, "error", done=True, success=False,
+                                detail=f"第 {tts_failed[0]} 页语音合成失败")
+                return False
+                
+            update_progress(session_id, "tts", total_slides, total_slides,
+                            f"全部 {tts_need} 页云端语音合成完成")
+        else:
+            update_progress(session_id, "tts", 0, total_slides,
+                            f"正在合成语音，共 {tts_need} 页...")
+
+            # 🆕 第一步：预分段，收集所有分段任务
+            MAX_SEGMENT_LENGTH = 200  # 每段最大字符数
+            all_segments = []  # (page_idx, page_num, segment_idx, segment_text)
+            for idx, d in tts_items:
+                text = d["notes"]
+                segments = _split_long_text(text, MAX_SEGMENT_LENGTH)
+                page_num = idx + 1
+                for seg_idx, seg_text in enumerate(segments):
+                    all_segments.append((idx, page_num, seg_idx, seg_text, d))
+
+            total_segments = len(all_segments)
+            print(f"[TTS] 预分段完成: {tts_need}页 → {total_segments}段")
+
+            # 🔧 第二步：按分段并发（始终保持 max_concurrent 个分段在处理）
+            max_concurrent = num_servers  # 并发数 = 实例数
+            segment_semaphore = asyncio.Semaphore(max_concurrent)
+
+            completed_pages = set()  # 记录已完成的页
+
+            async def _do_segment_tts(page_idx, page_num, seg_idx, seg_text, slide_data):
+                """处理单个分段（带故障转移）"""
+                nonlocal tts_done
+
+                async with segment_semaphore:
+                    # 生成分段音频临时文件
+                    temp_dir = os.path.dirname(slide_data["aud"])
+                    seg_file = os.path.join(temp_dir, f"seg_p{page_num}_s{seg_idx}.wav")
+
+                    seg_page_info = f"第{page_num}页-段{seg_idx+1}"
+
+                    # 🌟 改进：使用全局轮询计数器，确保任务均匀分布到所有实例
+                    global _tts_round_robin_counter
+                    try:
+                        _tts_round_robin_counter
+                    except NameError:
+                        _tts_round_robin_counter = 0
+
+                    # 使用全局计数器获取下一个实例索引（确保均匀分布）
+                    list_len = len(COSYVOICE_API_URLS)
+                    primary_idx = _tts_round_robin_counter % list_len
+                    _tts_round_robin_counter += 1
+
+                    # 构建轮询队列：[当前选中的实例, 其他实例按顺序]
+                    rotated_urls = [COSYVOICE_API_URLS[primary_idx]] + \
+                                   [COSYVOICE_API_URLS[i] for i in range(list_len) if i != primary_idx]
+
+                    # 🔧 Neural 音色（Edge TTS）直接走 Edge TTS，不走 CosyVoice
+                    is_neural = isinstance(real_voice_name, str) and "Neural" in real_voice_name
+                    if is_neural:
+                        print(f"[SEND] {seg_page_info} -> Edge TTS ({real_voice_name})")
+                        result = await _generate_edge(seg_text, seg_file, real_voice_name)
+                        if result:
+                            return page_idx, page_num, seg_idx, seg_file, True
+                        print(f"[FAIL] {seg_page_info} Edge TTS 失败")
+                        return page_idx, page_num, seg_idx, seg_file, False
+
+                    # 🔧 故障转移：遍历轮询好的实例队列（CosyVoice 路径）
+                    for attempt_idx, api_url in enumerate(rotated_urls):
+                        try:
+                            if attempt_idx == 0:
+                                print(f"[SEND] {seg_page_info} -> {api_url}")
+                            
+                            result = await _try_single_instance(
+                                seg_text, seg_file, real_voice_name, prompt_wav, prompt_text,
+                                registered_spk_id, api_url, seg_page_info, timeout=300
+                            )
+                            # 成功
+                            if attempt_idx > 0:
+                                print(f"[RETRY_SUCCESS] {seg_page_info} 备用实例 {api_url} 成功")
+                            else:
+                                print(f"[SUCCESS] {seg_page_info} 实例 {api_url} 生成完毕!")
+                            return page_idx, page_num, seg_idx, seg_file, True
+                        except Exception as e:
+                            # 失败，尝试下一个实例
+                            print(f"[FAIL] {seg_page_info} 实例 {api_url} 失败: {str(e)[:80]}")
+                            continue
+
+                    # 所有实例都失败，输出文本内容用于调试
+                    print(f"[ERROR] {seg_page_info} 所有实例均失败")
+                    if len(seg_text) > 100:
+                        print(f"[DEBUG] 失败文本({len(seg_text)}字): {seg_text[:100]}...")
+                    else:
+                        print(f"[DEBUG] 失败文本({len(seg_text)}字): {seg_text}")
                     return page_idx, page_num, seg_idx, seg_file, False
 
-                # 🔧 故障转移：遍历轮询好的实例队列（CosyVoice 路径）
-                for attempt_idx, api_url in enumerate(rotated_urls):
-                    try:
-                        if attempt_idx == 0:
-                            print(f"[SEND] {seg_page_info} -> {api_url}")
-                        
-                        result = await _try_single_instance(
-                            seg_text, seg_file, real_voice_name, prompt_wav, prompt_text,
-                            registered_spk_id, api_url, seg_page_info, timeout=300
-                        )
-                        # 成功
-                        if attempt_idx > 0:
-                            print(f"[RETRY_SUCCESS] {seg_page_info} 备用实例 {api_url} 成功")
-                        else:
-                            print(f"[SUCCESS] {seg_page_info} 实例 {api_url} 生成完毕!")
-                        return page_idx, page_num, seg_idx, seg_file, True
-                    except Exception as e:
-                        # 失败，尝试下一个实例
-                        print(f"[FAIL] {seg_page_info} 实例 {api_url} 失败: {str(e)[:80]}")
-                        continue
+            # 启动所有分段任务（信号量会限制并发数）
+            segment_coros = [
+                _do_segment_tts(idx, page_num, seg_idx, seg_text, d)
+                for idx, page_num, seg_idx, seg_text, d in all_segments
+            ]
+            segment_results = await asyncio.gather(*segment_coros)
 
-                # 所有实例都失败，输出文本内容用于调试
-                print(f"[ERROR] {seg_page_info} 所有实例均失败")
-                if len(seg_text) > 100:
-                    print(f"[DEBUG] 失败文本({len(seg_text)}字): {seg_text[:100]}...")
+            # 🆕 第三步：合并每个页面的分段音频
+            from collections import defaultdict
+            page_segments = defaultdict(list)  # page_idx -> [(seg_idx, seg_file), ...]
+
+            for page_idx, page_num, seg_idx, seg_file, success in segment_results:
+                if success:
+                    page_segments[page_idx].append((seg_idx, seg_file))
                 else:
-                    print(f"[DEBUG] 失败文本({len(seg_text)}字): {seg_text}")
-                return page_idx, page_num, seg_idx, seg_file, False
+                    # 标记页面失败
+                    if page_num not in tts_failed:
+                        tts_failed.append(page_num)
 
-        # 启动所有分段任务（信号量会限制并发数）
-        segment_coros = [
-            _do_segment_tts(idx, page_num, seg_idx, seg_text, d)
-            for idx, page_num, seg_idx, seg_text, d in all_segments
-        ]
-        segment_results = await asyncio.gather(*segment_coros)
+            # 合并每个页面的分段
+            for page_idx, segments_list in page_segments.items():
+                if not segments_list:
+                    continue
 
-        # 🆕 第三步：合并每个页面的分段音频
-        from collections import defaultdict
-        page_segments = defaultdict(list)  # page_idx -> [(seg_idx, seg_file), ...]
+                # 按seg_idx排序
+                segments_list.sort(key=lambda x: x[0])
 
-        for page_idx, page_num, seg_idx, seg_file, success in segment_results:
-            if success:
-                page_segments[page_idx].append((seg_idx, seg_file))
-            else:
-                # 标记页面失败
-                if page_num not in tts_failed:
-                    tts_failed.append(page_num)
-
-        # 合并每个页面的分段
-        for page_idx, segments_list in page_segments.items():
-            if not segments_list:
-                continue
-
-            # 按seg_idx排序
-            segments_list.sort(key=lambda x: x[0])
-
-            # 如果只有一个分段，直接重命名
-            if len(segments_list) == 1:
-                _, seg_file = segments_list[0]
-                target_file = slides_data[page_idx]["aud"]
-                if os.path.exists(seg_file):
-                    os.rename(seg_file, target_file)
-                    tts_done += 1
-                    update_progress(session_id, "tts", tts_done, total_slides,
-                                    f"已完成 {tts_done}/{tts_need} 页语音合成")
-            else:
-                # 多个分段，使用ffmpeg合并
-                target_file = slides_data[page_idx]["aud"]
-                temp_dir = os.path.dirname(target_file)
-                list_file = os.path.join(temp_dir, f"merge_p{page_idx}.txt")
-
-                with open(list_file, "w", encoding="utf-8") as f:
-                    for seg_idx, seg_file in segments_list:
-                        f.write(f"file '{os.path.abspath(seg_file).replace(os.sep, '/')}'\n")
-
-                cmd = [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "concat", "-safe", "0", "-i", list_file,
-                    target_file
-                ]
-
-                try:
-                    process = await asyncio.create_subprocess_exec(*cmd,
-                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                    await process.communicate()
-
-                    if process.returncode == 0:
-                        # 清理临时分段文件
-                        for _, seg_file in segments_list:
-                            if os.path.exists(seg_file):
-                                os.remove(seg_file)
-                        if os.path.exists(list_file):
-                            os.remove(list_file)
-
+                # 如果只有一个分段，直接重命名
+                if len(segments_list) == 1:
+                    _, seg_file = segments_list[0]
+                    target_file = slides_data[page_idx]["aud"]
+                    if os.path.exists(seg_file):
+                        os.rename(seg_file, target_file)
                         tts_done += 1
                         update_progress(session_id, "tts", tts_done, total_slides,
                                         f"已完成 {tts_done}/{tts_need} 页语音合成")
-                    else:
-                        if page_idx + 1 not in tts_failed:
-                            tts_failed.append(page_idx + 1)
-                except Exception as e:
-                    print(f"[ERROR] 合并第{page_idx+1}页音频失败: {e}")
-                    if page_idx + 1 not in tts_failed:
-                        tts_failed.append(page_idx + 1)
+                else:
+                    # 多个分段，使用ffmpeg合并
+                    target_file = slides_data[page_idx]["aud"]
+                    temp_dir = os.path.dirname(target_file)
+                    list_file = os.path.join(temp_dir, f"merge_p{page_idx}.txt")
 
-        if tts_failed:
-            update_progress(session_id, "error", done=True, success=False,
-                            detail=f"第 {tts_failed[0]} 页语音合成失败")
-            if registered_spk_id: await _unregister_speaker(registered_spk_id)
-            return False
+                    with open(list_file, "w", encoding="utf-8") as f:
+                        for seg_idx, seg_file in segments_list:
+                            f.write(f"file '{os.path.abspath(seg_file).replace(os.sep, '/')}'\n")
 
-        update_progress(session_id, "tts", total_slides, total_slides,
-                        f"全部 {tts_need} 页语音合成完成")
+                    cmd = [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "concat", "-safe", "0", "-i", list_file,
+                        target_file
+                    ]
+
+                    try:
+                         process = await asyncio.create_subprocess_exec(*cmd,
+                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                         await process.communicate()
+
+                         if process.returncode == 0:
+                             # 清理临时分段文件
+                             for _, seg_file in segments_list:
+                                 if os.path.exists(seg_file):
+                                     os.remove(seg_file)
+                             if os.path.exists(list_file):
+                                 os.remove(list_file)
+
+                             tts_done += 1
+                             update_progress(session_id, "tts", tts_done, total_slides,
+                                             f"已完成 {tts_done}/{tts_need} 页语音合成")
+                         else:
+                             if page_idx + 1 not in tts_failed:
+                                 tts_failed.append(page_idx + 1)
+                    except Exception as e:
+                         print(f"[ERROR] 合并第{page_idx+1}页音频失败: {e}")
+                         if page_idx + 1 not in tts_failed:
+                             tts_failed.append(page_idx + 1)
+
+            if tts_failed:
+                update_progress(session_id, "error", done=True, success=False,
+                                detail=f"第 {tts_failed[0]} 页语音合成失败")
+                if registered_spk_id: await _unregister_speaker(registered_spk_id)
+                return False
+
+            update_progress(session_id, "tts", total_slides, total_slides,
+                            f"全部 {tts_need} 页语音合成完成")
     else:
         tts_done = total_slides
-
 
     tts_total_elapsed = _time.time() - tts_total_start
     print(f"[TIME] [TTS 总耗时] {tts_total_elapsed:.1f}s | {len(tts_items)} 页 | {num_servers} 实例并行 | 平均 {tts_total_elapsed/max(len(tts_items),1):.1f}s/页")
 
-    # ── 阶段 3：视频渲染 ──
+    # ── 阶段 3+4 (仅 presenter 模式)：数字人生成 + 视频抠图 ──
+    dh_results = {}  # {page_idx: {"video_path": ..., "matte_path": ...}}
+    if video_mode == "presenter" and dh_pages and digital_human_photo:
+        try:
+            from digital_human import batch_generate_matted, auto_assign_poses
+            # 准备需要生成数字人的页面音频
+            dh_audio_files = {}
+            for page_num in dh_pages:
+                page_idx = page_num - 1  # 页码转索引
+                if 0 <= page_idx < len(slides_data) and os.path.exists(slides_data[page_idx]['aud']):
+                    dh_audio_files[page_num] = slides_data[page_idx]['aud']
+
+            if dh_audio_files:
+                # 姿态分配
+                if not pose_assignments:
+                    pose_assignments = auto_assign_poses(list(dh_audio_files.keys()))
+
+                dh_output_dir = os.path.join(temp_dir, "digital_human")
+                os.makedirs(dh_output_dir, exist_ok=True)
+                # 本次会话专属前缀：既是配额账本的用途留痕，也是失败页回收时的匹配键
+                dh_purpose_prefix = f"ppt2video:{session_id}:"
+
+                dh_total = len(dh_audio_files)
+                dh_done = 0
+                update_progress(session_id, "dh_generate", 0, dh_total, "正在生成数字人视频...")
+
+                # 逐页生成数字人视频（GPU显存限制，串行处理）
+                for page_num, audio_path in dh_audio_files.items():
+                    page_idx = page_num - 1
+                    pose = pose_assignments.get(page_num, 'neutral')
+                    # ⚠️ 每页必须用独立子目录：generate_matted_video 内部固定写
+                    # avatar_video.mp4 / alpha_matte.mp4 两个文件名，多页共用同一个
+                    # output_dir 会互相覆盖，最终所有页面都拿到最后一页的数字人视频。
+                    # （同机部署时服务端返回的是按 task_id 隔离的绝对路径，恰好绕开了
+                    #  这个问题；一旦跨机部署走 URL 下载分支就会真实踩中。）
+                    # batch_generate_matted() 里本来就是这么做的，这段内联循环漏了。
+                    page_output_dir = os.path.join(dh_output_dir, f"page_{page_num}")
+                    os.makedirs(page_output_dir, exist_ok=True)
+                    try:
+                        from digital_human import generate_matted_video
+                        result = generate_matted_video(
+                            photo_path=digital_human_photo,
+                            audio_path=audio_path,
+                            output_dir=page_output_dir,
+                            pose=pose,
+                            # purpose 同时用作"孤儿任务"回收时的页面标识，
+                            # 带上 session_id 保证跨任务唯一，不会张冠李戴
+                            purpose=f"{dh_purpose_prefix}page_{page_num}",
+                            # 用户在前端选的数字人模型（None 则用服务端默认）
+                            engine=dh_engine or "",
+                            expressiveness=dh_expressiveness or "",
+                        )
+                        if result:
+                            dh_results[page_idx] = result
+                    except Exception as e:
+                        print(f"[WARN] 第{page_num}页数字人生成失败: {e}")
+
+                    dh_done += 1
+                    update_progress(session_id, "dh_generate", dh_done, dh_total,
+                                    f"已生成 {dh_done}/{dh_total} 页数字人")
+
+                # ── 失败页自动回收 ──
+                # 有页面失败时，先别急着退化成"无数字人"：这些页的视频很可能
+                # 已经在 HeyGen 云端生成成功并且**已经扣费**了，只是本地在
+                # 轮询/下载阶段遇网络中断没拿到（2026-09-04 真实发生过，$0.32）。
+                # 凭服务端台账里的 video_id 把已付费的产物取回，补进 dh_results，
+                # 后面的渲染阶段就会正常合成数字人——用户看到的是完整成片。
+                failed_pages = [p for p in dh_audio_files if (p - 1) not in dh_results]
+                if failed_pages:
+                    print(f"[RECOVER] {len(failed_pages)} 页数字人缺失，"
+                          f"尝试从云端取回已付费产物: {failed_pages}")
+                    update_progress(session_id, "dh_generate", dh_done, dh_total,
+                                    "正在找回云端已生成的数字人...")
+                    try:
+                        from digital_human import recover_pending
+                        recovered = recover_pending(purpose_prefix=dh_purpose_prefix)
+                        for page_num in failed_pages:
+                            key = f"{dh_purpose_prefix}page_{page_num}"
+                            if key in recovered:
+                                dh_results[page_num - 1] = recovered[key]
+                                print(f"[RECOVER] ✅ 第{page_num}页已从云端取回")
+                        still = [p for p in failed_pages if (p - 1) not in dh_results]
+                        if still:
+                            print(f"[RECOVER] 第{still}页仍无数字人（云端也没有可用产物）")
+                    except Exception as e:
+                        print(f"[WARN] 云端取回失败: {e}")
+
+                update_progress(session_id, "matting", dh_total, dh_total,
+                                f"数字人抠图完成 ({len(dh_results)}/{dh_total} 页)")
+                print(f"[OK] 数字人生成完成: {len(dh_results)}/{dh_total} 页")
+        except ImportError as e:
+            print(f"[WARN] 数字人模块导入失败: {e}，跳过数字人生成")
+        except Exception as e:
+            print(f"[WARN] 数字人生成阶段出错: {e}，继续渲染（不含数字人）")
+
+    # ── 阶段 5：视频渲染（按页独立决定模式） ──
     render_done = 0
     render_sem = asyncio.Semaphore(MAX_RENDER_CONCURRENT)
 
@@ -1058,7 +1707,48 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
         nonlocal render_done
         async with render_sem:
             if not os.path.exists(d['aud']): return None
-            result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode=video_mode)
+
+            # presenter模式：按页独立决定渲染方式
+            if video_mode == "presenter" and idx in dh_results:
+                # 选中页面：演播室模式 + 数字人叠加
+                try:
+                    from digital_human import composite_pip
+                    # 先按studio模式渲染底图
+                    studio_vid = d['vid'].replace('.mp4', '_studio.mp4')
+                    await render_slide_video(d['img'], d['aud'], studio_vid, video_mode="studio")
+                    if os.path.exists(studio_vid):
+                        # 叠加数字人到演播室视频上
+                        composite_pip(
+                            ppt_image=None,  # 使用视频而非静态图
+                            avatar_video=dh_results[idx].get('video_path', ''),
+                            alpha_matte=dh_results[idx].get('matte_path', ''),
+                            audio_path=d['aud'],
+                            output_path=d['vid'],
+                            layout=pip_layout,
+                            base_video=studio_vid  # 使用演播室视频作为底层
+                        )
+                        # 清理临时studio视频
+                        if os.path.exists(studio_vid):
+                            os.remove(studio_vid)
+                        result = d['vid'] if os.path.exists(d['vid']) else None
+                    else:
+                        result = None
+                except Exception as e:
+                    print(f"[WARN] 第{idx+1}页数字人合成失败: {e}，回退到studio模式")
+                    result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="studio")
+            elif video_mode == "presenter" and dh_pages and (idx + 1) in dh_pages:
+                # 选中了数字人但生成失败的页面：保持演播室画面（只是没有数字人），
+                # 不要掉到全屏——否则一次云端故障会让整页画风突变，且用户很难
+                # 从成片看出"这页数字人失败了"还以为是布局本来就是全屏
+                print(f"[WARN] 第{idx+1}页数字人缺失，按演播室模式渲染（无数字人）")
+                result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="studio")
+            elif video_mode == "presenter":
+                # 未选中页面：全屏模式
+                result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="default")
+            else:
+                # 其他模式：原有逻辑
+                result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode=video_mode)
+
             render_done += 1
             update_progress(session_id, "render", render_done, total_slides,
                             f"已渲染 {render_done}/{total_slides} 页视频")
@@ -1068,16 +1758,31 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     render_tasks = [do_render(i, d) for i, d in enumerate(slides_data)]
     valid_vids = [v for v in await asyncio.gather(*render_tasks) if v]
     if not valid_vids:
+        print(f"[ERROR] [Render] 视频渲染失败：全部 {total_slides} 页均失败（常见原因：PPT 图片导出缺失、音频缺失）")
         update_progress(session_id, "error", done=True, success=False, detail="视频渲染失败")
         return False
+    if len(valid_vids) < total_slides:
+        print(f"[WARN] [Render] 仅 {len(valid_vids)}/{total_slides} 页渲染成功，缺失页将从成片跳过")
 
-    # ── 阶段 4：合并输出 ──
+    # ── 阶段 6：合并输出 ──
     update_progress(session_id, "merge", 0, 1, "正在合并视频片段为最终文件...")
     list_path = os.path.join(temp_dir, "list.txt")
     with open(list_path, "w", encoding="utf-8") as f:
         for v in valid_vids: f.write(f"file '{os.path.abspath(v).replace(os.sep, '/')}'\n")
 
     subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", output_video_path])
+
+    # 有数字人的任务：把"事后换比例重新合成"所需的素材留一份再清理临时目录。
+    # 数字人产物本身在 heygen_work/ 下不会被删，但幻灯片图和分段音频在 temp_dir
+    # 里，清掉就再也重建不了。存图+音频（而不是存渲染好的分段视频）体积小得多，
+    # 且足以重渲任意页面。
+    if dh_results:
+        try:
+            _save_recompose_manifest(session_id, output_video_path, slides_data,
+                                     dh_results, dh_pages, video_mode, pip_layout)
+        except Exception as e:
+            print(f"[WARN] 重合成素材保存失败（不影响本次成片）: {e}")
+
     cleanup_folder(temp_dir)
     # 只清理临时音色（p2v_ 前缀），不清理用户已保存的音色（u 前缀）
     if registered_spk_id and registered_spk_id.startswith("p2v_"):
@@ -1087,13 +1792,21 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     update_progress(session_id, "done", 1, 1, "视频生成完成！", done=True, success=True)
     return True
 
-# 🆕 添加入口参数 video_mode
-def run_generation(ppt_path, output_path, session_id, voice_name, video_mode="studio", effect_type="random"):
+# 🆕 入口函数 — 支持数字人参数
+def run_generation(ppt_path, output_path, session_id, voice_name, video_mode="studio", effect_type="random", **kwargs):
+    """视频生成入口。kwargs 支持 presenter 模式额外参数：
+       dh_pages, digital_human_photo, pose_assignments, dh_provider, pip_layout, dh_engine, dh_expressiveness
+    """
     temp_dir = os.path.join(os.path.dirname(output_path), f"temp_{session_id}")
     update_progress(session_id, "init", 0, 0, "任务已提交，正在初始化...")
     try:
-        asyncio.run(generate_video_task(ppt_path, output_path, temp_dir, voice_name, video_mode, session_id))
-        return True
+        result = bool(asyncio.run(generate_video_task(
+            ppt_path, output_path, temp_dir, voice_name, video_mode, session_id, **kwargs
+        )))
+        # 失败任务不会走到成功路径的 cleanup，这里统一兜底清理，避免 temp_* 残留
+        if not result:
+            cleanup_folder(temp_dir)
+        return result
     except Exception as e:
         print(f"[ERROR] 错误: {e}")
         update_progress(session_id, "error", done=True, success=False, detail=f"系统错误: {e}")

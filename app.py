@@ -1,16 +1,33 @@
 from flask import Flask, render_template, request, send_from_directory, redirect, url_for, Response, jsonify, session
 from functools import wraps
 import os
+import re
 import uuid
 import threading
 import time
 import json
 import requests
 import subprocess
+import shutil
 
 # 引入核心引擎
-from ppt2video_engine import run_generation, get_progress, clear_progress, _discover_cosyvoice_instances_tcp_only
+from ppt2video_engine import run_generation, get_progress, clear_progress, _discover_cosyvoice_instances_tcp_only, TTS_PROVIDER, DASHSCOPE_API_KEY, DASHSCOPE_MODEL, validate_pptx_package
 import db
+
+# 数字人功能开关（通过环境变量控制）
+DIGITAL_HUMAN_ENABLED = os.environ.get('DIGITAL_HUMAN_ENABLED', '0') == '1'
+
+# 数字人时长占全片总时长的上限比例。数字人按秒计费（Avatar III ~$0.02/秒、
+# IV ~$0.04/秒），而 PPT 其余页面只是本地渲染、几乎零成本；限制这个比例
+# 可以避免用户一次勾选过多页面导致费用失控。
+DH_DURATION_RATIO_LIMIT = float(os.environ.get('DH_DURATION_RATIO_LIMIT', '0.10'))
+
+# 比例限制的生效门槛：**预估的数字人视频时长**超过此值才启用 10% 限制。
+# 注意门槛看的是数字人时长而非全片时长——数字人用得少时（5 分钟以内）
+# 一律放行，不必受比例约束；只有数字人用量本身已经不小时，才额外要求它
+# 不超过全片的 10%，把成本真正会失控的场景兜住。
+# 5 分钟约合 Avatar III $5.0 / Avatar IV $11.1，作为开始介入成本控制的起点。
+DH_DURATION_LIMIT_MIN_DH = float(os.environ.get('DH_DURATION_LIMIT_MIN_DH', '300'))
 
 def _get_live_instances():
     """获取当前活跃的 CosyVoice 实例（同步版本，用于音色管理）"""
@@ -18,6 +35,25 @@ def _get_live_instances():
     if not urls:
         print("[WARN] 未发现任何 CosyVoice 实例")
     return urls
+
+def _upload_temp_audio(filepath):
+    """将本地音频上传至 tmpfile.link，获取一个临时直链下载 URL"""
+    url = "https://tmpfile.link/api/upload"
+    try:
+        with open(filepath, "rb") as f:
+            files = {"file": f}
+            r = requests.post(url, files=files, timeout=30)
+            r.raise_for_status()
+            res = r.json()
+            dl_url = res.get("downloadLink")
+            if dl_url:
+                print(f"[UPLOAD_TEMP] 上传 tmpfile.link 成功: {dl_url}")
+                return dl_url
+            else:
+                print(f"[UPLOAD_TEMP] 上传 tmpfile.link 失败，未找到 downloadLink: {res}")
+    except Exception as e:
+        print(f"[UPLOAD_TEMP] 上传 tmpfile.link 异常: {e}")
+    return None
 
 app = Flask(__name__)
 # 从本地配置读取密钥（config_local.py 不纳入版本控制）
@@ -29,14 +65,107 @@ except ImportError:
     print("[WARN] 未找到 config_local.py，使用随机 secret_key（重启后 session 会失效）")
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static', 'uploads')
-OUTPUT_FOLDER = os.path.join(BASE_DIR, 'static', 'outputs')
+# 演示版（run.py --demo）通过环境变量使用独立目录，生产不传则保持原路径
+UPLOAD_FOLDER = os.environ.get('P2V_UPLOAD_DIR') or os.path.join(BASE_DIR, 'static', 'uploads')
+OUTPUT_FOLDER = os.environ.get('P2V_OUTPUT_DIR') or os.path.join(BASE_DIR, 'static', 'outputs')
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
 # 存储正在运行的任务
 _tasks = {}
+
+_DEFAULT_VOICE_LABELS = {
+    'zh-CN-XiaoxiaoNeural': '甜美女生',
+    'zh-CN-YunjianNeural': '深沉男生',
+    'zero_shot': '临时克隆',
+}
+
+
+def clean_ppt_title(filename: str) -> str:
+    """从原始 PPT 文件名提取干净标题（去除路径与扩展名）。"""
+    base = os.path.basename((filename or '').strip())
+    stem, _ = os.path.splitext(base)
+    return stem.strip() or '未命名视频'
+
+
+def sanitize_download_name(name: str, fallback: str) -> str:
+    """清理下载文件名中的非法路径字符，确保以 .mp4 结尾。"""
+    raw = (name or '').strip()
+    if not raw:
+        return fallback
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', '_', raw).strip(' .')
+    if not cleaned:
+        return fallback
+    if not cleaned.lower().endswith('.mp4'):
+        cleaned += '.mp4'
+    return cleaned
+
+
+def extract_video_meta_and_thumb(video_path: str, output_folder: str, thumb_key: str) -> dict:
+    """
+    提取已生成视频的文件大小、时长（秒）并截取封面缩略图。
+    所有外部命令异常均静默降级，绝不影响视频生成主流程。
+    """
+    meta = {"file_size": 0, "duration": 0.0, "thumbnail_path": ""}
+    if not video_path or not os.path.isfile(video_path):
+        return meta
+
+    try:
+        meta["file_size"] = os.path.getsize(video_path)
+    except OSError:
+        pass
+
+    # 1. ffprobe 读取视频时长
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+            capture_output=True, text=True, encoding="utf-8", timeout=10
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            meta["duration"] = round(float(probe.stdout.strip()), 1)
+    except Exception as e:
+        print(f"[VIDEO_META] ffprobe 获取时长失败 ({thumb_key}): {e}")
+
+    # 2. ffmpeg 截取封面缩略图（宽 320px，优先第 1 秒，不足 1 秒取 0 秒）
+    try:
+        thumbs_dir = os.path.join(output_folder, "thumbs")
+        os.makedirs(thumbs_dir, exist_ok=True)
+        safe_key = re.sub(r'[^0-9A-Za-z_\-]', '_', thumb_key or 'thumb')
+        thumb_name = f"{safe_key}.jpg"
+        thumb_abs = os.path.join(thumbs_dir, thumb_name)
+        seek_sec = "1" if meta["duration"] >= 1.5 else "0"
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", seek_sec, "-i", video_path,
+            "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4",
+            thumb_abs
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=15)
+        if os.path.isfile(thumb_abs) and os.path.getsize(thumb_abs) > 0:
+            meta["thumbnail_path"] = f"/static/outputs/thumbs/{thumb_name}"
+    except Exception as e:
+        print(f"[VIDEO_META] 封面抽帧失败 ({thumb_key}): {e}")
+
+    return meta
+
+
+def format_video_asset_for_api(item: dict, output_folder: str) -> dict:
+    """为历史记录 API 补充访问 URL、友好下载名与物理文件存在标记。"""
+    out_name = item.get("output_filename") or ""
+    file_exists = bool(out_name) and os.path.isfile(os.path.join(output_folder, out_name))
+    title = item.get("title") or "未命名视频"
+    version_no = int(item.get("version_no") or 1)
+    title_count = int(item.get("title_count") or 1)
+    dl_stem = f"{title}_v{version_no}" if (title_count > 1 or version_no > 1) else title
+    from urllib.parse import quote
+    res = dict(item)
+    res["file_exists"] = file_exists
+    res["video_url"] = f"/static/outputs/{out_name}" if out_name else ""
+    res["preview_url"] = f"/preview/{out_name}" if out_name else ""
+    res["download_url"] = f"/download/{out_name}?name={quote(dl_stem + '.mp4')}" if out_name else ""
+    return res
 
 
 # ─── 音频处理工具 ───
@@ -162,23 +291,46 @@ def delete_account():
     if not result:
         return jsonify({"error": "密码错误，注销失败"}), 403
 
-    # 清理 CosyVoice 实例上的音色
-    speaker_ids = result.get('speaker_ids', [])
+    voices = result.get('voices', [])
+    
+    # 1. 尝试从百炼云端删除音色 (若配置了 API Key，且映射了 dashscope_voice_id)
+    if DASHSCOPE_API_KEY:
+        try:
+            from dashscope.audio.tts_v2 import VoiceEnrollmentService
+            import dashscope
+            dashscope.api_key = DASHSCOPE_API_KEY
+            service = VoiceEnrollmentService()
+            for v in voices:
+                dash_id = v.get('dashscope_voice_id')
+                if dash_id:
+                    try:
+                        print(f"[DASH_DELETE] 注销用户时清理云端音色: {dash_id}...")
+                        service.delete_voice(voice_id=dash_id)
+                    except Exception as e:
+                        print(f"[DASH_DELETE] 云端删除失败 {dash_id}: {e}")
+        except Exception as e:
+            print(f"[DASH_DELETE] 阿里云百炼服务初始化异常: {e}")
+            
+    # 2. 尝试从本地 GPU 实例删除
     live_urls = _get_live_instances()
-    for speaker_id in speaker_ids:
+    for v in voices:
+        local_id = v.get('cosyvoice_speaker_id')
         for api_url in live_urls:
             try:
-                requests.delete(f"{api_url}/api/speakers/{speaker_id}", timeout=10)
+                requests.delete(f"{api_url}/api/speakers/{local_id}", timeout=10)
             except:
                 pass
-        # 清理归档的音频文件
+
+    # 3. 清理归档的音频文件
+    for v in voices:
+        local_id = v.get('cosyvoice_speaker_id')
         for suffix in ['_std.wav', '_orig.wav', '_orig.mp3', '_orig.m4a']:
-            fpath = os.path.join(UPLOAD_FOLDER, f"voice_{speaker_id}{suffix}")
+            fpath = os.path.join(UPLOAD_FOLDER, f"voice_{local_id}{suffix}")
             if os.path.exists(fpath):
                 os.remove(fpath)
 
     username = result['user']['username']
-    print(f"[DELETE] [Account] 用户 {username} (ID:{user_id}) 已注销，清理了 {len(speaker_ids)} 个音色")
+    print(f"[DELETE] [Account] 用户 {username} (ID:{user_id}) 已注销，清理了 {len(voices)} 个音色")
 
     # 清除 session
     session.clear()
@@ -198,7 +350,7 @@ def list_voices():
 @app.route('/api/voices/create', methods=['POST'])
 @login_required
 def create_voice():
-    """创建新音色：上传 prompt_wav → 注册到所有 CosyVoice 实例 → 写数据库"""
+    """创建新音色：上传 prompt_wav → 注册到提供商并生成归档文件 → 写数据库映射"""
     voice_name = request.form.get('voice_name', '').strip()
     prompt_text = request.form.get('prompt_text', '').strip()
 
@@ -214,76 +366,28 @@ def create_voice():
         return jsonify({"error": "请选择录音文件"}), 400
 
     user_id = session['user_id']
-    speaker_id = db.make_speaker_id(user_id, voice_name)
+    local_id = db.make_speaker_id(user_id, voice_name)
 
-    # 保存原始上传文件
-    temp_path = os.path.join(UPLOAD_FOLDER, f"voice_{speaker_id}_orig{os.path.splitext(prompt_file.filename)[1]}")
+    # 1. 保存原始上传文件
+    temp_path = os.path.join(UPLOAD_FOLDER, f"voice_{local_id}_orig{os.path.splitext(prompt_file.filename)[1]}")
     prompt_file.save(temp_path)
 
-    # 转换为标准WAV格式（CosyVoice要求）
+    # 2. 转换为标准WAV格式
     try:
         prompt_path = convert_to_wav(temp_path)
         print(f"[CONVERT] [Audio] 音频已转换: {os.path.basename(temp_path)} → {os.path.basename(prompt_path)}")
     except ValueError as e:
-        # 清理临时文件
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+        if os.path.exists(temp_path): os.remove(temp_path)
         return jsonify({"error": str(e)}), 400
     except Exception as e:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+        if os.path.exists(temp_path): os.remove(temp_path)
         return jsonify({"error": f"音频处理失败: {str(e)}"}), 500
 
-    # 清理原始文件（如果转换后产生新文件）
     if prompt_path != temp_path and os.path.exists(temp_path):
         os.remove(temp_path)
 
-    # 注册到所有 CosyVoice 实例
-    success_count = 0
-    errors = []
-    live_urls = _get_live_instances()
-    if not live_urls:
-        if os.path.exists(prompt_path): os.remove(prompt_path)
-        return jsonify({"error": "音色注册失败：未发现任何 CosyVoice 实例，请确认语音服务已启动"}), 500
-    for api_url in live_urls:
-        try:
-            with open(prompt_path, 'rb') as f:
-                # 1. 增加超时时间：60秒 → 120秒
-                r = requests.post(
-                    f"{api_url}/api/speakers/register",
-                    data={"speaker_id": speaker_id, "prompt_text": prompt_text},
-                    files={"prompt_wav": (os.path.basename(prompt_path), f, "audio/wav")},
-                    timeout=120
-                )
-                r.raise_for_status()
-            success_count += 1
-            print(f"[OK] [Voice] 成功注册到 {api_url}")
-        except requests.exceptions.Timeout:
-            err = f"{api_url} 请求超时（可能音频文件过大）"
-            errors.append(err)
-            print(f"[TIMEOUT] [Voice] {err}")
-        except requests.exceptions.ConnectionError as e:
-            err = f"{api_url} 连接失败"
-            errors.append(err)
-            print(f"[ERROR] [Voice] {err}: {str(e)[:100]}")
-        except requests.exceptions.HTTPError as e:
-            err = f"{api_url} 返回错误: {e.response.status_code}"
-            errors.append(err)
-            print(f"[HTTP_ERROR] [Voice] {err} - {e.response.text[:200]}")
-        except Exception as e:
-            err = f"{api_url} 未知错误"
-            errors.append(err)
-            print(f"[ERROR] [Voice] {err}: {str(e)[:100]}")
-
-    if success_count == 0:
-        # 清理已转换的WAV文件
-        if os.path.exists(prompt_path):
-            os.remove(prompt_path)
-        error_msg = f"音色注册失败，语音服务不可用。\n详情: {'; '.join(errors)}"
-        return jsonify({"error": error_msg}), 500
-
-    # ✅ 保存标准WAV文件用于未来重注册（归档）
-    archived_wav_path = os.path.join(UPLOAD_FOLDER, f"voice_{speaker_id}_std.wav")
+    # 3. 保存归档标准WAV物理文件 (命名为稳定的 local ID: voice_u{user_id}_{hash}_std.wav)
+    archived_wav_path = os.path.join(UPLOAD_FOLDER, f"voice_{local_id}_std.wav")
     try:
         import shutil
         shutil.copy2(prompt_path, archived_wav_path)
@@ -291,14 +395,84 @@ def create_voice():
     except Exception as e:
         print(f"[WARN] 归档标准WAV失败: {e}")
 
+    dashscope_voice_id = None
+    success_count = 0
+
+    # 4. 根据当前提供商，执行对应注册逻辑
+    if TTS_PROVIDER == "dashscope":
+        try:
+            print(f"[DASH_ENROLL] 正在临时上传音频供百炼注册...")
+            temp_url = _upload_temp_audio(archived_wav_path)
+            if not temp_url:
+                if os.path.exists(prompt_path): os.remove(prompt_path)
+                if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
+                return jsonify({"error": "音色注册失败：音频上传临时公网空间失败，请检查网络连接"}), 500
+            
+            print(f"[DASH_ENROLL] 临时音频 URL: {temp_url}")
+            
+            from dashscope.audio.tts_v2 import VoiceEnrollmentService
+            import dashscope
+            dashscope.api_key = DASHSCOPE_API_KEY
+            service = VoiceEnrollmentService()
+            
+            model = DASHSCOPE_MODEL or "cosyvoice-v3.5-plus"
+            print(f"[DASH_ENROLL] 开始向阿里云百炼注册音色 ({model})...")
+            
+            created_voice_id = service.create_voice(
+                target_model=model,
+                prefix="p2v",
+                url=temp_url
+            )
+            print(f"[DASH_ENROLL] 阿里云百炼注册成功! Voice ID: {created_voice_id}")
+            
+            dashscope_voice_id = created_voice_id
+            success_count = 1
+            
+        except Exception as e:
+            if os.path.exists(prompt_path): os.remove(prompt_path)
+            if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
+            print(f"[DASH_ENROLL] 阿里云百炼注册异常: {e}")
+            return jsonify({"error": f"阿里云百炼音色注册失败: {str(e)}"}), 500
+    else:
+        # 注册到所有本地 CosyVoice 实例
+        errors = []
+        live_urls = _get_live_instances()
+        if not live_urls:
+            if os.path.exists(prompt_path): os.remove(prompt_path)
+            if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
+            return jsonify({"error": "音色注册失败：未发现任何 CosyVoice 实例，请确认语音服务已启动"}), 500
+            
+        for api_url in live_urls:
+            try:
+                with open(archived_wav_path, 'rb') as f:
+                    r = requests.post(
+                        f"{api_url}/api/speakers/register",
+                        data={"speaker_id": local_id, "prompt_text": prompt_text},
+                        files={"prompt_wav": (os.path.basename(archived_wav_path), f, "audio/wav")},
+                        timeout=120
+                    )
+                    r.raise_for_status()
+                success_count += 1
+                print(f"[OK] [Voice] 成功注册到 {api_url}")
+            except Exception as e:
+                err = f"{api_url} 注册失败"
+                errors.append(err)
+                print(f"[ERROR] [Voice] {err}: {str(e)[:100]}")
+
+        if success_count == 0:
+            if os.path.exists(prompt_path): os.remove(prompt_path)
+            if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
+            error_msg = f"音色注册失败，语音服务不可用。\n详情: {'; '.join(errors)}"
+            return jsonify({"error": error_msg}), 500
+
     # 清理临时转换文件
     if prompt_path != temp_path and os.path.exists(prompt_path):
         os.remove(prompt_path)
 
-    # 写数据库
+    # 5. 写入数据库映射记录
     try:
-        voice = db.add_voice(user_id, voice_name, speaker_id, prompt_text)
-        print(f"[OK] [Voice] 用户 {user_id} 创建音色: {voice_name} → {speaker_id} ({success_count} 实例)")
+        voice = db.add_voice(user_id, voice_name, cosyvoice_speaker_id=local_id, prompt_text=prompt_text, dashscope_voice_id=dashscope_voice_id)
+        print(f"[OK] [Voice] 用户 {user_id} 创建音色: {voice_name} -> {local_id} (已关联云端: {dashscope_voice_id is not None})")
         return jsonify({"message": f"音色「{voice_name}」创建成功", "voice": voice})
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
@@ -312,19 +486,319 @@ def delete_voice():
     if not voice_id:
         return jsonify({"error": "缺少 voice_id"}), 400
 
-    speaker_id = db.delete_voice(session['user_id'], voice_id)
-    if not speaker_id:
+    voice_ids = db.delete_voice(session['user_id'], voice_id)
+    if not voice_ids:
         return jsonify({"error": "音色不存在或无权删除"}), 404
 
-    # 从所有 CosyVoice 实例删除
+    local_id = voice_ids.get("cosyvoice_speaker_id")
+    dash_id = voice_ids.get("dashscope_voice_id")
+
+    # 1. 如果有云端 ID 映射，从阿里云百炼云端注销
+    if dash_id and DASHSCOPE_API_KEY:
+        try:
+            from dashscope.audio.tts_v2 import VoiceEnrollmentService
+            import dashscope
+            dashscope.api_key = DASHSCOPE_API_KEY
+            service = VoiceEnrollmentService()
+            print(f"[DASH_DELETE] 正在从阿里云百炼注销云端音色: {dash_id}...")
+            service.delete_voice(voice_id=dash_id)
+            print(f"[DASH_DELETE] 阿里云百炼音色注销成功!")
+        except Exception as e:
+            print(f"[DASH_DELETE] 阿里云百炼音色注销异常: {e}")
+
+    # 2. 从所有本地 CosyVoice 实例注销
     for api_url in _get_live_instances():
         try:
-            requests.delete(f"{api_url}/api/speakers/{speaker_id}", timeout=10)
+            requests.delete(f"{api_url}/api/speakers/{local_id}", timeout=10)
         except:
             pass
 
-    print(f"[DELETE] [Voice] 用户 {session['user_id']} 删除音色: {speaker_id}")
+    # 3. 删除本地的归档物理文件
+    for suffix in ['_std.wav', '_orig.wav', '_orig.mp3', '_orig.m4a']:
+        fpath = os.path.join(UPLOAD_FOLDER, f"voice_{local_id}{suffix}")
+        if os.path.exists(fpath):
+            os.remove(fpath)
+
+    print(f"[DELETE] [Voice] 用户 {session['user_id']} 删除音色: {local_id}")
     return jsonify({"message": "已删除"})
+
+
+# ─── 数字人管理 API（仅在 DIGITAL_HUMAN_ENABLED 时注册）───
+
+if DIGITAL_HUMAN_ENABLED:
+
+    @app.route('/api/ppt/preview', methods=['POST'])
+    @login_required
+    def ppt_preview():
+        """PPT 预览：上传 PPTX，导出缩略图 + 提取备注"""
+        if 'file' not in request.files:
+            return jsonify({"error": "未上传文件"}), 400
+        file = request.files['file']
+        if file.filename == '' or not file.filename.lower().endswith('.pptx'):
+            return jsonify({"error": "请上传 .pptx 文件"}), 400
+
+        preview_session_id = str(uuid.uuid4())[:8]
+        temp_dir = os.path.join(UPLOAD_FOLDER, f"temp_{preview_session_id}")
+        os.makedirs(temp_dir, exist_ok=True)
+
+        # 保存上传的 PPTX
+        pptx_path = os.path.join(temp_dir, file.filename)
+        file.save(pptx_path)
+
+        # 导出缩略图（480x270）
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            powerpoint = None
+            try:
+                powerpoint = win32com.client.Dispatch("PowerPoint.Application")
+                presentation = powerpoint.Presentations.Open(
+                    os.path.abspath(pptx_path), ReadOnly=True, WithWindow=False
+                )
+                slide_count = len(presentation.Slides)
+                for i, slide in enumerate(presentation.Slides):
+                    img_path = os.path.join(temp_dir, f"{i+1}.png")
+                    slide.Export(img_path, "PNG", 480, 270)
+                presentation.Close()
+            finally:
+                if powerpoint:
+                    try:
+                        powerpoint.Quit()
+                    except:
+                        pass
+                pythoncom.CoUninitialize()
+        except Exception as e:
+            print(f"[PPT_PREVIEW] 缩略图导出失败: {e}")
+            return jsonify({"error": f"PPT 解析失败: {str(e)}"}), 500
+
+        # 用 python-pptx 提取备注
+        slides_info = []
+        try:
+            from pptx import Presentation
+            # 时长估算复用后端同一个函数，避免前端另写一套公式导致
+            # "页面上显示的估算" 与 "真正计费用的估算" 对不上
+            try:
+                from heygen.media_adapter import estimate_speech_seconds
+            except ImportError:
+                def estimate_speech_seconds(t, chars_per_second=4.5, min_seconds=2.0):
+                    return max(min_seconds, len((t or '').strip()) / chars_per_second)
+
+            prs = Presentation(pptx_path)
+            for i, slide in enumerate(prs.slides):
+                notes_text = ''
+                if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                    notes_text = slide.notes_slide.notes_text_frame.text.strip()
+                notes_preview = (notes_text[:80] + '...') if len(notes_text) > 80 else notes_text
+                thumbnail_url = f"/static/uploads/temp_{preview_session_id}/{i+1}.png"
+                # 无讲稿的页面不会生成语音，时长按 0 计
+                est = round(estimate_speech_seconds(notes_text), 1) if notes_text else 0.0
+                slides_info.append({
+                    "page": i + 1,
+                    "thumbnail_url": thumbnail_url,
+                    "notes": notes_text,
+                    "notes_preview": notes_preview,
+                    "char_count": len(notes_text),
+                    "est_seconds": est,
+                })
+        except Exception as e:
+            print(f"[PPT_PREVIEW] 备注提取失败: {e}")
+            return jsonify({"error": f"备注提取失败: {str(e)}"}), 500
+
+        total_est = round(sum(s["est_seconds"] for s in slides_info), 1)
+        return jsonify({
+            "success": True,
+            "session_id": preview_session_id,
+            "slides": slides_info,
+            "total_pages": len(slides_info),
+            "total_est_seconds": total_est,
+            # 数字人时长上限：占全片总时长的比例（成本护栏）。
+            # 是否生效取决于"已选页面的数字人时长"是否超过 dh_limit_min_dh，
+            # 而这依赖用户勾选，故由前端在选择变化时实时判定。
+            "dh_ratio_limit": DH_DURATION_RATIO_LIMIT,
+            "dh_limit_seconds": round(total_est * DH_DURATION_RATIO_LIMIT, 1),
+            "dh_limit_min_dh": DH_DURATION_LIMIT_MIN_DH,
+        })
+
+    @app.route('/api/ppt/classify', methods=['POST'])
+    @login_required
+    def ppt_classify():
+        """用本地多模态模型判断每页版式，推荐数字人出场页面。
+
+        只收 session_id，缩略图和讲稿都由服务端从 temp_<sid>/ 重新读取——
+        不接受前端传路径，避免构造 ../ 读到任意文件。
+        """
+        data = request.get_json(silent=True) or {}
+        session_id = str(data.get('session_id', ''))
+        # preview 生成的是 uuid4 前 8 位，只可能是十六进制字符
+        if not re.fullmatch(r'[0-9a-f]{1,32}', session_id):
+            return jsonify({"error": "session_id 非法"}), 400
+
+        temp_dir = os.path.join(UPLOAD_FOLDER, f"temp_{session_id}")
+        if not os.path.isdir(temp_dir):
+            return jsonify({"error": "预览会话不存在或已过期，请重新上传"}), 404
+
+        pptx_files = [f for f in os.listdir(temp_dir) if f.lower().endswith('.pptx')]
+        if not pptx_files:
+            return jsonify({"error": "预览会话缺少源文件，请重新上传"}), 404
+
+        # 讲稿是重要判据（正文页的讲稿通常明显更长），与缩略图一起送模型
+        slides = []
+        try:
+            from pptx import Presentation
+            prs = Presentation(os.path.join(temp_dir, pptx_files[0]))
+            for i, slide in enumerate(prs.slides):
+                notes = ''
+                if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                    notes = slide.notes_slide.notes_text_frame.text.strip()
+                slides.append({
+                    "page": i + 1,
+                    "thumbnail_path": os.path.join(temp_dir, f"{i+1}.png"),
+                    "notes": notes,
+                })
+        except Exception as e:
+            print(f"[PPT_CLASSIFY] 读取讲稿失败: {e}")
+            return jsonify({"error": f"读取讲稿失败: {e}"}), 500
+
+        try:
+            import slide_classifier
+            t0 = time.time()
+            results = slide_classifier.classify_slides(slides)
+            elapsed = round(time.time() - t0, 1)
+        except Exception as e:
+            # 智能推荐只是锦上添花，挂了不该阻断整个生成流程，
+            # 前端收到 available=false 会退回首尾页启发式
+            print(f"[PPT_CLASSIFY] 分类失败: {e}")
+            return jsonify({"success": False, "available": False,
+                            "error": str(e)}), 200
+
+        by_model = sum(1 for r in results if r.get("source") == "model")
+        recommended = [r["page"] for r in results if r.get("dh_recommended")]
+        print(f"[PPT_CLASSIFY] {len(results)} 页 / {elapsed}s / "
+              f"模型判定 {by_model} 页 / 推荐出场 {recommended}")
+
+        return jsonify({
+            "success": True,
+            "available": by_model > 0,
+            "slides": results,
+            "recommended_pages": recommended,
+            "elapsed": elapsed,
+        })
+
+    @app.route('/api/digital-human/upload', methods=['POST'])
+    @login_required
+    def dh_upload():
+        """上传数字人照片"""
+        if 'photo' not in request.files:
+            return jsonify({"error": "请上传照片"}), 400
+        photo = request.files['photo']
+        name = request.form.get('name', '').strip()
+        if not name:
+            return jsonify({"error": "请输入数字人名称"}), 400
+        if photo.filename == '':
+            return jsonify({"error": "请选择照片文件"}), 400
+
+        user_id = session['user_id']
+        ext = os.path.splitext(photo.filename)[1].lower() or '.png'
+        file_id = str(uuid.uuid4())[:8]
+        filename = f"dh_u{user_id}_{file_id}{ext}"
+        save_path = os.path.join(UPLOAD_FOLDER, filename)
+        photo.save(save_path)
+
+        # 创建缩略图（200x200）
+        thumb_filename = f"dh_u{user_id}_{file_id}_thumb{ext}"
+        thumb_path = os.path.join(UPLOAD_FOLDER, thumb_filename)
+        try:
+            from PIL import Image
+            img = Image.open(save_path)
+            img.thumbnail((200, 200), Image.LANCZOS)
+            img.save(thumb_path)
+        except Exception as e:
+            print(f"[DH_UPLOAD] 缩略图生成失败: {e}")
+            # 回退：直接复制原图作为缩略图
+            shutil.copy2(save_path, thumb_path)
+
+        # 尝试调用数字人预处理服务（可选）——engine=heygen 时这一步会自动在
+        # 云端建档（或退回预置形象），返回的 avatar_id 会在写库后存进
+        # digital_humans.metadata，供后续生成视频时直接复用，不用每次都
+        # 重新按照片哈希查一遍
+        processed_path = ""
+        heygen_avatar_id = None
+        heygen_avatar_source = None
+        try:
+            from digital_human import preprocess_photo
+            preprocess_res = preprocess_photo(save_path)
+            processed_path = preprocess_res.get("processed_path", "")
+            heygen_avatar_id = preprocess_res.get("avatar_id")
+            heygen_avatar_source = preprocess_res.get("source") or (
+                "cache" if preprocess_res.get("avatar_cached") else "created")
+        except ImportError:
+            print("[DH_UPLOAD] digital_human 模块不可用，跳过预处理")
+        except Exception as e:
+            print(f"[DH_UPLOAD] 预处理失败: {e}")
+
+        # 写入数据库
+        try:
+            dh = db.add_digital_human(
+                user_id=user_id,
+                name=name,
+                original_photo_path=f"/static/uploads/{filename}",
+                processed_photo_path=processed_path,
+                thumbnail_path=f"/static/uploads/{thumb_filename}"
+            )
+            if heygen_avatar_id:
+                dh = db.update_digital_human_metadata(
+                    dh["id"], user_id,
+                    heygen_avatar_id=heygen_avatar_id,
+                    heygen_avatar_source=heygen_avatar_source,
+                ) or dh
+                print(f"[DH_UPLOAD] 已记录 HeyGen avatar_id={heygen_avatar_id} "
+                      f"(source={heygen_avatar_source}) → 数字人#{dh['id']}")
+            print(f"[OK] [DH] 用户 {user_id} 创建数字人: {name}")
+            return jsonify({"message": f"数字人「{name}」创建成功", "digital_human": dh})
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+
+    @app.route('/api/digital-human/list', methods=['GET'])
+    @login_required
+    def dh_list():
+        """获取当前用户的数字人列表"""
+        user_id = session['user_id']
+        humans = db.get_user_digital_humans(user_id)
+        return jsonify({"digital_humans": humans})
+
+    @app.route('/api/digital-human/<int:dh_id>', methods=['DELETE'])
+    @login_required
+    def dh_delete(dh_id):
+        """删除数字人"""
+        user_id = session['user_id']
+        result = db.delete_digital_human(dh_id, user_id)
+        if not result:
+            return jsonify({"error": "数字人不存在或无权删除"}), 404
+
+        # 清理物理文件
+        for key in ['original_photo_path', 'processed_photo_path', 'thumbnail_path']:
+            rel_path = result.get(key, '')
+            if rel_path:
+                abs_path = os.path.join(BASE_DIR, rel_path.lstrip('/'))
+                if os.path.exists(abs_path):
+                    try:
+                        os.remove(abs_path)
+                    except Exception as e:
+                        print(f"[DH_DELETE] 文件清理失败 {abs_path}: {e}")
+
+        print(f"[DELETE] [DH] 用户 {user_id} 删除数字人: {result.get('name')}")
+        return jsonify({"message": "已删除"})
+
+    @app.route('/api/digital-human/<int:dh_id>/default', methods=['POST'])
+    @login_required
+    def dh_set_default(dh_id):
+        """设置默认数字人"""
+        user_id = session['user_id']
+        success = db.set_default_digital_human(dh_id, user_id)
+        if not success:
+            return jsonify({"error": "数字人不存在或无权操作"}), 404
+        return jsonify({"message": "已设为默认"})
 
 
 # ─── 主页面 ───
@@ -343,19 +817,144 @@ def index():
             upload_path = os.path.join(UPLOAD_FOLDER, safe_filename)
             file.save(upload_path)
 
+            # PPT 包结构预检：坏包文件会让 PowerPoint COM 打开失败或 0 页导出，
+            # 故障表现隐蔽（服务端日志静默），这里提前拦截并给出可操作提示
+            ok, err_msg = validate_pptx_package(upload_path)
+            if not ok:
+                os.remove(upload_path)
+                print(f"[REJECT] [Upload] 用户 {session.get('display_name')} 上传的文件未通过包结构预检: {err_msg}")
+                return jsonify({"error": err_msg}), 400
+
             selected_voice = request.form.get('voice', '')
             video_mode = request.form.get('video_mode', 'studio')
+
+            # 数字人相关参数提取（仅在功能启用时）
+            dh_extra_kwargs = {}
+            if DIGITAL_HUMAN_ENABLED:
+                dh_pages_str = request.form.get('dh_pages', '')
+                dh_pages = [int(p) for p in dh_pages_str.split(',') if p.strip()] if dh_pages_str else None
+                digital_human_id = request.form.get('digital_human_id', '')
+                if video_mode == 'presenter':
+                    digital_human_photo = None
+                    if digital_human_id:
+                        dh_info = db.get_digital_human(int(digital_human_id), session['user_id'])
+                        if dh_info:
+                            photo_path = dh_info.get('processed_photo_path') or dh_info.get('original_photo_path')
+                            if photo_path:
+                                if photo_path.startswith('/'):
+                                    digital_human_photo = os.path.join(app.root_path, photo_path.lstrip('/'))
+                                else:
+                                    digital_human_photo = photo_path
+
+                    # 回退：若未选择数字人，尝试自动选择默认或第一个可用
+                    if not digital_human_photo:
+                        # db 里的函数名是 get_user_digital_humans；此前误写成
+                        # get_digital_humans，一旦走到这个回退分支就会 AttributeError
+                        all_dh = db.get_user_digital_humans(session['user_id'])
+                        fallback_dh = next((d for d in all_dh if d.get('is_default')), None) or (all_dh[0] if all_dh else None)
+                        if fallback_dh:
+                            photo_path = fallback_dh.get('processed_photo_path') or fallback_dh.get('original_photo_path')
+                            if photo_path:
+                                if photo_path.startswith('/'):
+                                    digital_human_photo = os.path.join(app.root_path, photo_path.lstrip('/'))
+                                else:
+                                    digital_human_photo = photo_path
+                                print(f"[DEBUG] DH 自动回退选择: id={fallback_dh['id']}, name={fallback_dh.get('name')}")
+
+                    # 姿态分配：由前端「姿态预设」单选统一应用到所有数字人页面。
+                    # 只有支持 motionPrompt 的模型（Avatar IV）才真正生效；
+                    # Avatar III 下服务端会丢弃，这里照传即可，无副作用。
+                    pose_assignments = None
+                    global_pose = request.form.get('dh_pose', '').strip()
+                    from digital_human import POSE_PRESETS
+                    if global_pose in POSE_PRESETS and dh_pages:
+                        pose_assignments = {p: global_pose for p in dh_pages}
+
+                    # 数字人高度占画面比例（前端三选一：2/3 / 1/2 / 1/3）。
+                    # 只影响合成阶段的画面大小，与数字人生成费用无关。
+                    pip_layout = None
+                    try:
+                        ratio = float(request.form.get('dh_height_ratio', '') or 0)
+                    except ValueError:
+                        ratio = 0
+                    if 0.1 <= ratio <= 1.0:
+                        from digital_human import DH_PIP_LAYOUT
+                        pip_layout = {**DH_PIP_LAYOUT, 'height_ratio': ratio}
+
+                    # ── 服务端复核数字人时长阈值 ──
+                    # 前端会禁用生成按钮，但那只是提示；绕过前端（改 DOM / 直接
+                    # POST）仍能提交，而数字人是按秒真实扣费的，必须在服务端兜住。
+                    if dh_pages:
+                        try:
+                            from pptx import Presentation
+                            from heygen.media_adapter import estimate_speech_seconds
+                            prs = Presentation(upload_path)
+                            per_page, total_sec = {}, 0.0
+                            for i, sl in enumerate(prs.slides):
+                                txt = ''
+                                if sl.has_notes_slide and sl.notes_slide.notes_text_frame:
+                                    txt = sl.notes_slide.notes_text_frame.text.strip()
+                                sec = estimate_speech_seconds(txt) if txt else 0.0
+                                per_page[i + 1] = sec
+                                total_sec += sec
+                            sel_sec = sum(per_page.get(p, 0.0) for p in dh_pages)
+                            limit_sec = total_sec * DH_DURATION_RATIO_LIMIT
+                            # 门槛看数字人时长：用得少（10 分钟以内）一律放行
+                            enforce = sel_sec > DH_DURATION_LIMIT_MIN_DH
+                            if enforce and sel_sec > limit_sec:
+                                msg = (f"数字人时长已达系统阈值：所选页面约 "
+                                       f"{sel_sec/60:.1f} 分钟，已超过 "
+                                       f"{DH_DURATION_LIMIT_MIN_DH/60:.0f} 分钟，"
+                                       f"且超过全片 {total_sec/60:.1f} 分钟的 "
+                                       f"{DH_DURATION_RATIO_LIMIT*100:.0f}%（上限 {limit_sec:.0f} 秒）。"
+                                       f"请减少勾选的数字人页面后重试。")
+                                print(f"[BLOCK] {msg}")
+                                return jsonify({"error": msg, "code": "dh_duration_exceeded",
+                                                "selected_seconds": round(sel_sec, 1),
+                                                "limit_seconds": round(limit_sec, 1),
+                                                "total_seconds": round(total_sec, 1)}), 400
+                        except Exception as e:
+                            # 校验本身失败不应挡住正常生成，仅记录
+                            print(f"[WARN] 数字人时长阈值校验跳过: {e}")
+
+                    # 用户选的数字人模型；只接受白名单内的值，避免任意串透传到云端
+                    dh_engine = request.form.get('dh_engine', '').strip()
+                    try:
+                        from heygen.pose_map import ENGINES as _DH_ENGINES
+                        if dh_engine not in _DH_ENGINES:
+                            dh_engine = None
+                    except ImportError:
+                        dh_engine = None
+
+                    # 动作表现力，仅 Avatar IV 生效；白名单校验避免任意串透传
+                    dh_expressiveness = request.form.get('dh_expressiveness', '').strip()
+                    if dh_expressiveness not in ('high', 'medium', 'low'):
+                        dh_expressiveness = None
+
+                    dh_extra_kwargs = {
+                        'dh_pages': dh_pages,
+                        'digital_human_photo': digital_human_photo,
+                        'pose_assignments': pose_assignments,
+                        'pip_layout': pip_layout,
+                        'dh_engine': dh_engine,
+                        'dh_expressiveness': dh_expressiveness,
+                    }
+                    print(f"[DEBUG] DH Args - mode={video_mode}, id={digital_human_id}, "
+                          f"dh_pages={dh_pages}, engine={dh_engine or '服务端默认'}, "
+                          f"height_ratio={ratio or '默认'}, photo={digital_human_photo}")
 
             # 判断音色类型
             user_id = session['user_id']
             prompt_wav_path = None
             prompt_text = ''
+            voice_label = _DEFAULT_VOICE_LABELS.get(selected_voice, selected_voice or '系统默认')
 
             if selected_voice.startswith('u'):
                 # 用户自定义音色，验证所有权
                 voice_info = db.get_voice_by_speaker_id(user_id, selected_voice)
                 if not voice_info:
                     return jsonify({"error": "音色不存在或无权使用"}), 403
+                voice_label = voice_info.get('voice_name') or voice_label
                 # 使用已注册的 speaker_id，设为 zero_shot 模式
                 voice_config = {
                     "voice_name": "zero_shot",
@@ -386,11 +985,48 @@ def index():
             output_video_name = f"{session_id}_output.mp4"
             output_video_path = os.path.join(OUTPUT_FOLDER, output_video_name)
 
+            # 记录视频资产（仅记录新生成任务，不提供删除）
+            slide_count = 0
+            try:
+                from pptx import Presentation
+                slide_count = len(Presentation(upload_path).slides)
+            except Exception:
+                pass
+            try:
+                db.create_video_asset(
+                    user_id=user_id,
+                    session_id=session_id,
+                    title=clean_ppt_title(file.filename),
+                    source_filename=file.filename,
+                    output_filename=output_video_name,
+                    video_mode=video_mode,
+                    voice_name=voice_label,
+                    slide_count=slide_count,
+                    status='processing',
+                )
+            except Exception as e:
+                print(f"[WARN] 写入视频资产记录失败 ({session_id}): {e}")
+
             print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice}")
 
             def _run_task():
-                success = run_generation(upload_path, output_video_path, session_id, voice_config, video_mode=video_mode)
+                success = run_generation(upload_path, output_video_path, session_id, voice_config, video_mode=video_mode, **dh_extra_kwargs)
                 _tasks[session_id]["success"] = success
+                try:
+                    if success and os.path.isfile(output_video_path):
+                        meta = extract_video_meta_and_thumb(output_video_path, OUTPUT_FOLDER, session_id)
+                        db.complete_video_asset(
+                            session_id=session_id,
+                            duration=meta["duration"],
+                            file_size=meta["file_size"],
+                            thumbnail_path=meta["thumbnail_path"],
+                            slide_count=slide_count or None,
+                        )
+                    else:
+                        prog = get_progress(session_id) or {}
+                        db.fail_video_asset(session_id, prog.get("detail") or "视频生成失败")
+                except Exception as e:
+                    print(f"[WARN] 更新视频资产状态失败 ({session_id}): {e}")
 
             t = threading.Thread(target=_run_task, daemon=True)
             _tasks[session_id] = {"thread": t, "output": output_video_name, "success": None}
@@ -399,8 +1035,26 @@ def index():
             return jsonify({"session_id": session_id})
 
     user = current_user()
-    voices = db.get_user_voices(session['user_id'])
-    return render_template('index.html', user=user, voices=voices)
+    user_id = session['user_id']
+    voices = db.get_user_voices(user_id)
+    # 数字人列表（仅在功能启用时查询）
+    digital_humans = db.get_user_digital_humans(user_id) if DIGITAL_HUMAN_ENABLED else []
+    # 数字人模型清单（含价格与能力）；取不到就传空列表，前端自动隐藏该选择器
+    dh_engines, dh_default_engine = [], ''
+    if DIGITAL_HUMAN_ENABLED:
+        try:
+            from heygen.pose_map import engine_options
+            dh_engines = engine_options()
+            from config_local import HEYGEN_CONFIG
+            dh_default_engine = HEYGEN_CONFIG.get('default_engine', 'avatar_iii')
+        except Exception as e:
+            print(f"[WARN] 读取数字人模型清单失败: {e}")
+
+    return render_template('index.html', user=user, voices=voices,
+                           digital_humans=digital_humans,
+                           dh_engines=dh_engines,
+                           dh_default_engine=dh_default_engine,
+                           digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 
 @app.route('/api/progress/<session_id>')
@@ -426,15 +1080,127 @@ def progress_stream(session_id):
                     headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
 
+@app.route('/api/videos', methods=['GET'])
+@login_required
+def api_list_videos():
+    """查询当前登录用户的历史视频资产（只读，不提供删除接口）。"""
+    user_id = session['user_id']
+    keyword = request.args.get('q', '').strip()
+    mode = request.args.get('mode', '').strip().lower()
+    if mode == 'presenter' and not DIGITAL_HUMAN_ENABLED:
+        mode = ''
+    try:
+        page = int(request.args.get('page', 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(request.args.get('page_size', 12))
+    except (TypeError, ValueError):
+        page_size = 12
+
+    data = db.get_user_videos(user_id, keyword=keyword, mode=mode, page=page, page_size=page_size)
+    data["items"] = [format_video_asset_for_api(it, OUTPUT_FOLDER) for it in data["items"]]
+    data["digital_human_enabled"] = DIGITAL_HUMAN_ENABLED
+    return jsonify(data)
+
+
 @app.route('/preview/<filename>')
 @login_required
 def preview(filename):
-    return render_template('preview.html', filename=filename)
+    return render_template('preview.html', filename=filename,
+                           digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 @app.route('/download/<filename>')
 @login_required
 def download(filename):
-    return send_from_directory(OUTPUT_FOLDER, filename, as_attachment=True)
+    dl_name = sanitize_download_name(request.args.get('name', ''), filename)
+    return send_from_directory(OUTPUT_FOLDER, filename, as_attachment=True, download_name=dl_name)
+
+
+@app.route('/api/recompose', methods=['POST'])
+@login_required
+def api_recompose():
+    """
+    用已留档的素材，按新的数字人画面比例重新合成成片。
+
+    纯本地 FFmpeg 操作：复用已生成的数字人产物，**不重新调用云端、不产生费用**。
+    输出为新文件（不覆盖原片），便于用户对比后自行取舍。
+
+    表单参数：session_id、height_ratio(0.1~1.0)
+    """
+    session_id = (request.form.get('session_id') or '').strip()
+    try:
+        ratio = float(request.form.get('height_ratio', ''))
+    except (TypeError, ValueError):
+        return jsonify({'error': '缺少或非法的 height_ratio'}), 400
+    if not session_id:
+        return jsonify({'error': '缺少 session_id'}), 400
+    if not (0.1 <= ratio <= 1.0):
+        return jsonify({'error': 'height_ratio 需在 0.1~1.0 之间'}), 400
+
+    try:
+        from digital_human import DH_PIP_LAYOUT
+        from ppt2video_engine import recompose_with_layout
+        layout = {**DH_PIP_LAYOUT, 'height_ratio': ratio}
+        out_name = recompose_with_layout(session_id, layout)
+    except FileNotFoundError as e:
+        # 素材已被清理，或该任务本就没有数字人
+        return jsonify({'error': str(e), 'code': 'assets_unavailable'}), 404
+    except Exception as e:
+        print(f"[ERROR] 重合成失败: {e}")
+        return jsonify({'error': f'重合成失败: {e}'}), 500
+
+    # 将重合成的新成片也登记为用户的视频资产
+    try:
+        user_id = session['user_id']
+        orig = db.get_video_asset_by_session(session_id, user_id=user_id)
+        ratio_map = {67: '2/3', 50: '1/2', 33: '1/3'}
+        pct = int(round(ratio * 100))
+        ratio_label = ratio_map.get(pct, f'{pct}%')
+        base_title = (orig.get('title') if orig else session_id)
+        recomp_sid = os.path.splitext(out_name)[0]
+        out_abs = os.path.join(OUTPUT_FOLDER, out_name)
+        meta = extract_video_meta_and_thumb(out_abs, OUTPUT_FOLDER, recomp_sid)
+        db.create_video_asset(
+            user_id=user_id,
+            session_id=recomp_sid,
+            title=f"{base_title} (数字人 {ratio_label})",
+            source_filename=(orig.get('source_filename') if orig else ''),
+            output_filename=out_name,
+            video_mode='presenter',
+            voice_name=(orig.get('voice_name') if orig else ''),
+            slide_count=(orig.get('slide_count') if orig else 0),
+            status='completed',
+            parent_session_id=session_id,
+            duration=meta["duration"],
+            file_size=meta["file_size"],
+            thumbnail_path=meta["thumbnail_path"],
+        )
+    except Exception as e:
+        print(f"[WARN] 记录重合成视频资产失败 ({session_id}): {e}")
+
+    print(f"[OK] [Recompose] {session_id} → {out_name} (ratio={ratio})")
+    return jsonify({'filename': out_name,
+                    'url': f'/static/outputs/{out_name}',
+                    'preview': f'/preview/{out_name}'})
+
+
+@app.route('/api/recompose/available/<session_id>', methods=['GET'])
+@login_required
+def api_recompose_available(session_id):
+    """查询某任务是否还留有可重合成的素材（供前端决定是否显示调整面板）。"""
+    from ppt2video_engine import RECOMPOSE_DIR
+    mf = os.path.join(RECOMPOSE_DIR, session_id, 'manifest.json')
+    if not os.path.isfile(mf):
+        return jsonify({'available': False})
+    try:
+        with open(mf, encoding='utf-8') as f:
+            m = json.load(f)
+        dh_pages = [p['page_num'] for p in m.get('pages', []) if p.get('has_dh')]
+        return jsonify({'available': bool(dh_pages), 'dh_pages': dh_pages,
+                        'current_ratio': (m.get('pip_layout') or {}).get('height_ratio')})
+    except Exception:
+        return jsonify({'available': False})
 
 if __name__ == '__main__':
     print("[START] 服务启动: http://0.0.0.0:5001")

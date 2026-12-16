@@ -5,3 +5,6 @@ edge-tts
 python-pptx
 pywin32
 azure-cognitiveservices-speech
+Pillow
+opencv-python
+httpx
