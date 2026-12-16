@@ -335,36 +335,49 @@ def _generate_pipeline(task_id: str, update, *, photo_path: str, audio_path: str
     # ③ 上传音频资产
     audio_asset_id = provider.upload_asset(audio_path, _content_type(audio_path))
 
-    # ④ 提交云端生成任务
+    # ④ 提交云端生成任务（默认 webm 极速拆轨；若云端 webm 异常则自动兜底 mp4 + 本地 RVM）
     update("submitted")
     matte_mode = CFG["matte_mode"]
-    if matte_mode == "chromakey":
-        output_format, background = "mp4", {"type": "color", "value": "#00FF00"}
-    else:  # split | passthrough 都需要 webm 带 alpha
-        output_format, background = "webm", None
-
     motion = pose_map.motion_prompt(pose, engine_used, text_prompt)
-    video_id = provider.create_video(
-        avatar_info["avatar_id"], audio_asset_id,
-        output_format=output_format, engine=engine_used,
-        resolution=resolution_override or CFG["resolution"],
-        aspect_ratio=CFG["aspect_ratio"], fit=CFG["fit"],
-        motion_prompt=motion, background=background,
-        expressiveness=expressiveness,
-        title=f"p2v_{task_id}",
-    )
-    # ⚠️ 一拿到 video_id 立刻落盘登记：从这一刻起云端已开始扣费。
-    # 若后续轮询/下载中断，凭这条记录仍能把已付费的产物取回（/api/recover）。
-    pending_ledger.add(video_id, task_id=task_id, out_dir=out_dir,
-                       purpose=purpose, engine=engine_used,
-                       output_format=output_format, matte_mode=matte_mode,
-                       pose=pose, audio_path=audio_path)
 
-    return _finalize_generation(
-        task_id, update, out_dir, video_id, output_format=output_format,
-        estimate=estimate, purpose=purpose, pose=pose, engine_used=engine_used,
-        engine_warning=engine_warning, credit_duration_seconds=duration,
-    )
+    def _submit_and_finalize(use_matte_mode: str) -> dict:
+        if use_matte_mode in ("chromakey", "rvm"):
+            fmt, bg = "mp4", {"type": "color", "value": "#00FF00"}
+        else:  # split | passthrough 都需要 webm 带 alpha
+            fmt, bg = "webm", None
+
+        vid = provider.create_video(
+            avatar_info["avatar_id"], audio_asset_id,
+            output_format=fmt, engine=engine_used,
+            resolution=resolution_override or CFG["resolution"],
+            aspect_ratio=CFG["aspect_ratio"], fit=CFG["fit"],
+            motion_prompt=motion, background=bg,
+            expressiveness=expressiveness,
+            title=f"p2v_{task_id}",
+        )
+        # ⚠️ 一拿到 video_id 立刻落盘登记：从这一刻起云端已开始扣费。
+        # 若后续轮询/下载中断，凭这条记录仍能把已付费的产物取回（/api/recover）。
+        pending_ledger.add(vid, task_id=task_id, out_dir=out_dir,
+                           purpose=purpose, engine=engine_used,
+                           output_format=fmt, matte_mode=use_matte_mode,
+                           pose=pose, audio_path=audio_path)
+
+        return _finalize_generation(
+            task_id, update, out_dir, vid, output_format=fmt,
+            estimate=estimate, purpose=purpose, pose=pose, engine_used=engine_used,
+            engine_warning=engine_warning, credit_duration_seconds=duration,
+            matte_mode_override=use_matte_mode,
+        )
+
+    try:
+        return _submit_and_finalize(matte_mode)
+    except HeyGenError as e:
+        if matte_mode == "split" and e.status >= 500:
+            from heygen.rvm_matte import is_rvm_available
+            if is_rvm_available():
+                print(f"[HeyGen-DH] ⚠️ 云端 webm 生成失败 ({e})，自动降级为 mp4 + 本地 RVM 重试...")
+                return _submit_and_finalize("rvm")
+        raise
 
 
 def _generate_pipeline_from_script(task_id: str, update, *, photo_path: str,
@@ -407,7 +420,7 @@ def _generate_pipeline_from_script(task_id: str, update, *, photo_path: str,
     # ④ 提交云端生成任务
     update("submitted")
     matte_mode = CFG["matte_mode"]
-    if matte_mode == "chromakey":
+    if matte_mode in ("chromakey", "rvm"):
         output_format, background = "mp4", {"type": "color", "value": "#00FF00"}
     else:
         output_format, background = "webm", None
@@ -442,7 +455,8 @@ def _generate_pipeline_from_script(task_id: str, update, *, photo_path: str,
 def _finalize_generation(task_id: str, update, out_dir: str, video_id: str, *,
                          output_format: str, estimate: dict, purpose: str,
                          pose: str, engine_used: str, engine_warning: str | None,
-                         credit_duration_seconds: float | None) -> dict:
+                         credit_duration_seconds: float | None,
+                         matte_mode_override: str | None = None) -> dict:
     """
     生成任务提交之后的公共尾段：轮询 → 下载 → 拆分 alpha/绿幕 → 水印处理 →
     记账 → 组装响应。音频驱动与脚本驱动两条流程共用。
@@ -467,7 +481,7 @@ def _finalize_generation(task_id: str, update, out_dir: str, video_id: str, *,
                           "请升级套餐或改用 watermark_policy=keep 仅做测试",
                           status=402, code="watermark_rejected")
 
-    matte_mode = CFG["matte_mode"]
+    matte_mode = matte_mode_override or CFG["matte_mode"]
     crop_bottom = int(CFG.get("watermark_crop_px", 0)) if watermark_policy == "crop" else 0
     pair = media.to_matted_pair(raw_path, out_dir, mode=matte_mode,
                                 crop_bottom=crop_bottom)

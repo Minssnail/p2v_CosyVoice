@@ -158,7 +158,8 @@ def has_alpha(path: str) -> bool:
     pf = (info.get("pix_fmt") or "").lower()
     if pf.startswith(_ALPHA_PIX_PREFIXES):
         return True
-    return str(info.get("alpha_mode", "")).strip() == "1"
+    alpha_flag = info.get("alpha_mode") or info.get("ALPHA_MODE") or ""
+    return str(alpha_flag).strip() == "1"
 
 
 def alpha_transparent_ratio(path: str, *, sample_width: int = 160) -> float:
@@ -303,6 +304,51 @@ def split_chromakey(src: str, out_video: str, out_matte: str, *,
     return _pair_result(out_video, out_matte, "chromakey")
 
 
+def split_rvm(src: str, out_video: str, out_matte: str, *,
+              crop_bottom: int = 0, timeout: int = 600) -> dict:
+    """
+    本地 RobustVideoMatting (RVM) 人像抠像路径：
+    不依赖原图是否透明或纯绿底，直接逐帧抠出精准人物 alpha 蒙版。
+    """
+    if not os.path.isfile(src):
+        raise MediaError(f"源文件不存在: {src}")
+    from heygen.rvm_matte import run_rvm_matting
+    try:
+        run_rvm_matting(src, out_video, out_matte,
+                        crop_bottom=crop_bottom, timeout=timeout)
+    except Exception as e:
+        raise MediaError(f"split_rvm 失败: {e}")
+    return _pair_result(out_video, out_matte, "rvm")
+
+
+def _matte_has_rectangular_background(matte_path: str, *, sample_width: int = 160) -> bool:
+    """
+    检测绿幕抠像后的蒙版是否仍残留整块矩形背景（典型症状：用户上传白底方图，
+    HeyGen 仅在上下留绿边，chromakey 只抠掉上下绿边，中间整行左右满宽全白）。
+    """
+    if not os.path.isfile(matte_path):
+        return False
+    buf = _run_ffmpeg_bytes([
+        "-i", matte_path, "-vframes", "1",
+        "-vf", f"scale={sample_width}:-2",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ])
+    if not buf or len(buf) < sample_width * 20:
+        return False
+    h = len(buf) // sample_width
+    # 检查中部 30%~70% 行的最左/最右边缘像素：正常人物抠像左右两边缘应为纯黑（背景），
+    # 若左右边缘大片都是纯白（>=240），说明存在未抠除的矩形底色
+    edge_white = 0
+    edge_total = 0
+    for y in range(int(h * 0.30), int(h * 0.70)):
+        row_off = y * sample_width
+        for x in (0, 1, 2, sample_width - 3, sample_width - 2, sample_width - 1):
+            edge_total += 1
+            if buf[row_off + x] >= 240:
+                edge_white += 1
+    return edge_total > 0 and (edge_white / edge_total) > 0.75
+
+
 def _pair_result(out_video: str, out_matte: str, mode: str) -> dict:
     return {
         "avatar_video": out_video,
@@ -354,6 +400,17 @@ def to_matted_pair(src: str, out_dir: str, *, mode: str = "auto",
         result = split_chromakey(src, out_video, out_matte, key_color=key_color,
                                  similarity=similarity, blend=blend,
                                  crop_bottom=crop_bottom, encoder=encoder)
+        # 若绿幕抠像后仍残留矩形背景（如白底照片），自动回退本地 RVM 二次人像抠像
+        if _matte_has_rectangular_background(out_matte):
+            try:
+                from heygen.rvm_matte import is_rvm_available
+                if is_rvm_available():
+                    print("[HeyGen-Media] ⚠️ 检测到绿幕蒙版残留矩形背景（原图可能含白底），自动切换 RVM 人像抠像...")
+                    result = split_rvm(src, out_video, out_matte, crop_bottom=crop_bottom)
+            except Exception as e:
+                print(f"[HeyGen-Media] ⚠️ RVM 自动回退失败，保留绿幕蒙版: {e}")
+    elif mode == "rvm":
+        result = split_rvm(src, out_video, out_matte, crop_bottom=crop_bottom)
     else:
         raise MediaError(f"未知 matte_mode: {mode}")
 
