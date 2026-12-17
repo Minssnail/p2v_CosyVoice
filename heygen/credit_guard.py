@@ -29,6 +29,7 @@ CREDIT_RATE_PER_MIN = {
     "avatar_iii": 3,
     "avatar_iv": 20,
     "avatar_v": 20,
+    "heygen-avatar-6-turbo": 20,
 }
 
 # API 钱包账号按 USD/秒 计费，与网页版包月的 credits/分钟 是两套完全不同的
@@ -36,11 +37,12 @@ CREDIT_RATE_PER_MIN = {
 #
 # ⚠️ 此表须与 heygen/pose_map.py 的 ENGINES 保持一致（前端标价读那份，
 # 这里做扣费预估与余额熔断，两边不一致会导致"标价 A、按 B 拦截"）。
-# 数值来源：钱包余额实测（2026-09-05），详见 pose_map.ENGINES 的注释。
+# 数值来源：钱包余额实测（2026-09-05 / 2026-12-17），详见 pose_map.ENGINES 的注释。
 USD_RATE_PER_SEC = {
-    "avatar_iii": 0.0167,   # 实测 $0.33/19.8s
-    "avatar_iv": 0.0371,    # 实测 $0.75/20.2s
-    "avatar_v": 0.0371,     # 未实测，按与 IV 同价估算
+    "avatar_iii": 0.0167,            # 实测 $0.33/19.8s
+    "avatar_iv": 0.0371,             # 实测 $0.75/20.2s
+    "avatar_v": 0.0371,              # 未实测，按与 IV 同价估算
+    "heygen-avatar-6-turbo": 0.0500, # 实测 $0.10/2.0s (1080p)
 }
 
 

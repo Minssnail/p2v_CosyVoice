@@ -240,17 +240,19 @@
                 {% if dh_engines %}
                 <div class="mt-5">
                     <label class="block text-sm font-semibold text-gray-700 mb-2">数字人模型</label>
-                    <div class="grid grid-cols-2 gap-3">
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         {% for e in dh_engines %}
                         <label class="cursor-pointer">
                             <input type="radio" name="dh_engine" value="{{ e.id }}"
-                                   class="peer sr-only dh-engine-radio" data-motion="{{ 1 if e.motion else 0 }}"
+                                   class="peer sr-only dh-engine-radio"
+                                   data-motion="{{ 1 if e.motion else 0 }}"
+                                   data-expressiveness="{{ 1 if e.expressiveness else 0 }}"
                                    {% if e.id == dh_default_engine %}checked{% endif %}>
-                            <div class="px-4 py-3 rounded-xl border-2 border-gray-200 bg-white hover:bg-gray-50
+                            <div class="px-3.5 py-3 rounded-xl border-2 border-gray-200 bg-white hover:bg-gray-50
                                         peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all h-full">
-                                <div class="flex items-baseline justify-between">
+                                <div class="flex items-baseline justify-between gap-1">
                                     <span class="text-sm font-bold text-gray-800">{{ e.label }}</span>
-                                    <span class="text-xs font-semibold {% if e.usd_per_sec <= 0.03 %}text-green-600{% else %}text-orange-500{% endif %}">
+                                    <span class="text-xs font-semibold shrink-0 {% if e.usd_per_sec <= 0.03 %}text-green-600{% else %}text-orange-500{% endif %}">
                                         {{ e.price_display }}/秒
                                     </span>
                                 </div>
@@ -295,41 +297,46 @@
                             {% endfor %}
                         </div>
 
-                        <!-- 动作表现力 -->
-                        <label class="block text-sm font-semibold text-gray-700 mt-4 mb-2">
-                            动作表现力
-                            <span class="text-xs font-normal text-gray-400">（不传时云端按「低」处理）</span>
-                        </label>
-                        <div class="grid grid-cols-3 gap-2">
-                            {% set expr_opts = [
-                                ('high',   '高', '动作幅度最大，表情丰富'),
-                                ('medium', '中', '适度动作，自然稳重'),
-                                ('low',    '低', '动作克制，接近静态')
-                            ] %}
-                            {% for eid, name, desc in expr_opts %}
-                            <label class="cursor-pointer">
-                                <input type="radio" name="dh_expressiveness" value="{{ eid }}"
-                                       class="peer sr-only" {% if eid == 'high' %}checked{% endif %}>
-                                <div class="px-2 py-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
-                                            peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center">
-                                    <div class="text-sm font-bold text-gray-700">{{ name }}</div>
-                                    <div class="text-[10px] text-gray-400 mt-0.5 leading-tight">{{ desc }}</div>
-                                </div>
+                        <!-- 动作表现力（仅 Avatar IV 支持） -->
+                        <div id="dh-expressiveness-panel">
+                            <label class="block text-sm font-semibold text-gray-700 mt-4 mb-2">
+                                动作表现力
+                                <span class="text-xs font-normal text-gray-400">（不传时云端按「低」处理）</span>
                             </label>
-                            {% endfor %}
+                            <div class="grid grid-cols-3 gap-2">
+                                {% set expr_opts = [
+                                    ('high',   '高', '动作幅度最大，表情丰富'),
+                                    ('medium', '中', '适度动作，自然稳重'),
+                                    ('low',    '低', '动作克制，接近静态')
+                                ] %}
+                                {% for eid, name, desc in expr_opts %}
+                                <label class="cursor-pointer">
+                                    <input type="radio" name="dh_expressiveness" value="{{ eid }}"
+                                           class="peer sr-only" {% if eid == 'high' %}checked{% endif %}>
+                                    <div class="px-2 py-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
+                                                peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center">
+                                        <div class="text-sm font-bold text-gray-700">{{ name }}</div>
+                                        <div class="text-[10px] text-gray-400 mt-0.5 leading-tight">{{ desc }}</div>
+                                    </div>
+                                </label>
+                                {% endfor %}
+                            </div>
                         </div>
                     </div>
                 </div>
 
                 <script>
-                    // 姿态面板只在支持动作的模型（Avatar IV）下显示——
-                    // Avatar III 会静默丢弃 motionPrompt，展示选项只会误导用户
+                    // 姿态面板在支持 motionPrompt 的模型（Avatar IV / Avatar 6 Turbo）下显示；
+                    // 动作表现力仅 Avatar IV 支持，切换到其他引擎时自动隐藏。
                     (function () {
                         const panel = document.getElementById('dh-pose-panel');
+                        const exprPanel = document.getElementById('dh-expressiveness-panel');
                         function syncPosePanel() {
                             const sel = document.querySelector('.dh-engine-radio:checked');
-                            const show = sel && sel.dataset.motion === '1';
-                            panel.classList.toggle('hidden', !show);
+                            const showMotion = sel && sel.dataset.motion === '1';
+                            const showExpr = sel && sel.dataset.expressiveness === '1';
+                            panel.classList.toggle('hidden', !showMotion);
+                            if (exprPanel) exprPanel.classList.toggle('hidden', !showExpr);
                         }
                         document.querySelectorAll('.dh-engine-radio')
                             .forEach(r => r.addEventListener('change', syncPosePanel));

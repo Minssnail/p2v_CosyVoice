@@ -29,8 +29,49 @@ MOTION_PROMPTS = {
     "greeting":   "friendly waving gesture, welcoming smile",
 }
 
-# 支持动作提示的引擎
-_MOTION_CAPABLE = {"avatar_iv"}
+# Avatar 6 / 6 Turbo 专属导演级提示词（面向右侧画中画微课讲师场景）：
+# 1. 加入时间节奏过渡（避免挥手/指点/思考等瞬时动作贯穿整段）；
+# 2. 加入画中画空间约束（面向镜头、双手控制在胸腹画框内不出画、示意方向朝向左侧大屏）。
+_V6_BASE_GUARD = (
+    "facing the camera with steady eye contact, calm professional lecturer posture, "
+    "keep hands comfortably within the chest-to-waist frame without leaving the edges, "
+    "smooth natural pacing with no repetitive loops"
+)
+
+MOTION_PROMPTS_V6 = {
+    "neutral": (
+        f"{_V6_BASE_GUARD}; relaxed shoulders, subtle natural head nods on key phrases, "
+        "minimal hand movement"
+    ),
+    "presenting": (
+        f"{_V6_BASE_GUARD}; warm confident delivery, occasionally making a gentle open-palm "
+        "gesture slightly toward the viewer's left as if introducing content on a slide, "
+        "then naturally relaxing the hands back"
+    ),
+    "explaining": (
+        f"{_V6_BASE_GUARD}; engaging teaching demeanor, fluid conversational hand gestures "
+        "around chest height synchronized with speech rhythm and emphasis, subtle warm smiles"
+    ),
+    "thinking": (
+        f"{_V6_BASE_GUARD}; brief thoughtful slight head tilt and reflective expression when "
+        "posing a question or analyzing, then returning smoothly to composed explanation "
+        "without holding a frozen hand-on-chin pose"
+    ),
+    "pointing": (
+        f"{_V6_BASE_GUARD}; poised authoritative tone, briefly raising an index finger or "
+        "making a crisp emphasizing gesture on key points, then lowering the hand naturally "
+        "between phrases"
+    ),
+    "greeting": (
+        f"{_V6_BASE_GUARD}; begins with a warm welcoming smile and a brief friendly wave "
+        "for the first one to two seconds, then smoothly lowers the hand into a relaxed, "
+        "approachable speaking posture for the rest of the talk"
+    ),
+}
+
+# 支持动作提示的引擎（Avatar IV 与 Avatar 6 Turbo 均支持 motionPrompt）
+_MOTION_CAPABLE = {"avatar_iv", "heygen-avatar-6-turbo"}
+_V6_MOTION_ENGINES = {"heygen-avatar-6-turbo", "heygen-avatar-6"}
 
 # 默认姿态，需与前端姿态卡片默认选中项、digital_human.DEFAULT_POSE 一致
 DEFAULT_POSE = "presenting"
@@ -59,7 +100,9 @@ ENGINES = {
         "price_display": "$0.02",
         "price_verified": True,
         "motion": False,          # 不支持 motionPrompt，姿态选择会被丢弃
-        "desc": "性价比最高，口型同步稳定",
+        "expressiveness": False,
+        "default_resolution": "720p",
+        "desc": "720p · 性价比最高，口型同步稳定",
         "note": "不支持姿态动作（选了也不生效）",
     },
     "avatar_iv": {
@@ -68,8 +111,22 @@ ENGINES = {
         "price_display": "$0.04",
         "price_verified": True,
         "motion": True,           # 支持 motionPrompt + expressiveness
-        "desc": "支持姿态动作与表情，画面更生动",
-        "note": "姿态选择在此模型下才真正生效",
+        "expressiveness": True,
+        "default_resolution": "720p",
+        "desc": "720p · 支持姿态动作与表情，画面自然",
+        "note": "姿态与动作表现力均生效",
+    },
+    "heygen-avatar-6-turbo": {
+        "label": "Avatar 6 Turbo",
+        # 2026-12-17 钱包余额实测：2.0s 实扣 $0.1000 → $0.0500/秒
+        "usd_per_sec": 0.0500,
+        "price_display": "$0.05",
+        "price_verified": True,
+        "motion": True,           # 支持 motionPrompt（语义驱动动态动作）
+        "expressiveness": False,  # 不传四代 expressiveness 字段
+        "default_resolution": "1080p",
+        "desc": "1080p · 六代高速版，语义驱动自然动作",
+        "note": "1080p 高清画质，支持姿态动作",
     },
     # Avatar V 暂不开放给前端选择：它靠参考视频驱动动作，需要形象所在分组里
     # 有可用的 digital_twin 参考，条件不满足时会直接失败；价格又与 IV 相同，
@@ -81,11 +138,18 @@ ENGINES = {
         "price_display": "$0.04",
         "price_verified": False,
         "motion": False,          # 走参考视频驱动，不吃 motionPrompt
+        "expressiveness": False,
+        "default_resolution": "720p",
         "desc": "最高保真，由参考视频驱动动作",
         "note": "需形象所在分组有可用参考视频",
         "selectable": False,      # 不在前端选择器中展示
     },
 }
+
+
+def default_resolution(engine: str, fallback: str = "720p") -> str:
+    """按引擎返回默认分辨率（如 Avatar 6 Turbo 自动 1080p，三/四代沿用 720p）。"""
+    return (ENGINES.get(engine) or {}).get("default_resolution") or fallback
 
 
 def engine_options() -> list[dict]:
@@ -107,18 +171,24 @@ def normalize(pose: str | None) -> str:
     return DEFAULT_POSE
 
 
+def _prompts_for_engine(engine: str) -> dict[str, str]:
+    return MOTION_PROMPTS_V6 if engine in _V6_MOTION_ENGINES else MOTION_PROMPTS
+
+
 def motion_prompt(pose: str, engine: str, text_prompt: str = "") -> str | None:
     """
     生成 motionPrompt。引擎不支持时返回 None（由调用方决定是否打日志）。
+    Avatar IV 使用简短提示词，Avatar 6 系列自动路由至导演级 MOTION_PROMPTS_V6。
 
     Args:
         pose:        6 种预设之一
-        engine:      avatar_iii | avatar_iv | avatar_v
+        engine:      avatar_iii | avatar_iv | avatar_v | heygen-avatar-6-turbo
         text_prompt: 上游透传的自由文本，追加在姿态提示之后
     """
     if engine not in _MOTION_CAPABLE:
         return None
-    parts = [MOTION_PROMPTS.get(normalize(pose), MOTION_PROMPTS[DEFAULT_POSE])]
+    table = _prompts_for_engine(engine)
+    parts = [table.get(normalize(pose), table[DEFAULT_POSE])]
     if text_prompt:
         parts.append(text_prompt.strip())
     return ", ".join(p for p in parts if p)
@@ -127,10 +197,11 @@ def motion_prompt(pose: str, engine: str, text_prompt: str = "") -> str | None:
 def describe(engine: str) -> dict:
     """/api/poses 用：列出姿态及其在当前引擎下是否真正生效。"""
     effective = engine in _MOTION_CAPABLE
+    table = _prompts_for_engine(engine)
     return {
         pose: {
             **meta,
-            "motion_prompt": MOTION_PROMPTS[pose],
+            "motion_prompt": table[pose],
             "effective": effective,
         }
         for pose, meta in POSE_PRESETS.items()
