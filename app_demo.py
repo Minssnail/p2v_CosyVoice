@@ -624,10 +624,12 @@ def index():
     except Exception as e:
         print(f"[WARN][DEMO] 读取数字人模型清单失败: {e}")
 
+    from ppt2video_engine import STUDIO_BG_PRESETS
     return render_template('index.html', user=user, voices=voices,
                            digital_humans=digital_humans,
                            dh_engines=dh_engines,
                            dh_default_engine=dh_default_engine,
+                           studio_bg_presets=STUDIO_BG_PRESETS,
                            digital_human_enabled=True)
 
 
@@ -679,7 +681,9 @@ def api_list_videos():
 @app.route('/preview/<filename>')
 @login_required
 def preview(filename):
+    from ppt2video_engine import STUDIO_BG_PRESETS
     return render_template('preview.html', filename=filename,
+                           studio_bg_presets=STUDIO_BG_PRESETS,
                            digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 

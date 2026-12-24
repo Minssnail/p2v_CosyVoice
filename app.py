@@ -828,6 +828,12 @@ def index():
             selected_voice = request.form.get('voice', '')
             video_mode = request.form.get('video_mode', 'studio')
 
+            # 演播室学科背景选择（白名单校验，默认 tech）
+            from ppt2video_engine import STUDIO_BG_PRESETS
+            studio_bg = request.form.get('studio_bg', 'tech').strip()
+            if studio_bg not in STUDIO_BG_PRESETS:
+                studio_bg = 'tech'
+
             # 数字人相关参数提取（仅在功能启用时）
             dh_extra_kwargs = {}
             if DIGITAL_HUMAN_ENABLED:
@@ -870,16 +876,40 @@ def index():
                     if global_pose in POSE_PRESETS and dh_pages:
                         pose_assignments = {p: global_pose for p in dh_pages}
 
-                    # 数字人高度占画面比例（前端三选一：2/3 / 1/2 / 1/3）。
-                    # 只影响合成阶段的画面大小，与数字人生成费用无关。
-                    pip_layout = None
-                    try:
-                        ratio = float(request.form.get('dh_height_ratio', '') or 0)
-                    except ValueError:
-                        ratio = 0
-                    if 0.1 <= ratio <= 1.0:
-                        from digital_human import DH_PIP_LAYOUT
-                        pip_layout = {**DH_PIP_LAYOUT, 'height_ratio': ratio}
+                    # 数字人版式与布局参数（仅影响合成阶段，不产生额外云端费用）
+                    # - studio（演播室半身模式，默认）：可调 height_ratio (2/3 / 1/2 / 1/3)
+                    # - circle（圆形头像模式）：可调 circle_position(四角)、circle_bg(多配色)、circle_ratio(大小)
+                    from digital_human import DH_PIP_LAYOUT, CIRCLE_POSITIONS, CIRCLE_BG_PRESETS
+                    dh_layout_style = request.form.get('dh_layout_style', 'studio').strip()
+                    if dh_layout_style not in ('studio', 'circle'):
+                        dh_layout_style = 'studio'
+
+                    pip_layout = {**DH_PIP_LAYOUT, 'style': dh_layout_style}
+                    if dh_layout_style == 'circle':
+                        c_pos = request.form.get('dh_circle_position', 'bottom_right').strip()
+                        if c_pos not in CIRCLE_POSITIONS:
+                            c_pos = 'bottom_right'
+                        c_bg = request.form.get('dh_circle_bg', 'soft_blue').strip()
+                        if c_bg not in CIRCLE_BG_PRESETS:
+                            c_bg = 'soft_blue'
+                        try:
+                            c_ratio = float(request.form.get('dh_circle_ratio', '0.24') or 0.24)
+                        except ValueError:
+                            c_ratio = 0.24
+                        c_ratio = max(0.14, min(0.40, c_ratio))
+                        pip_layout.update({
+                            'circle_position': c_pos,
+                            'circle_bg': c_bg,
+                            'circle_ratio': c_ratio,
+                        })
+                        ratio = c_ratio
+                    else:
+                        try:
+                            ratio = float(request.form.get('dh_height_ratio', '') or 0)
+                        except ValueError:
+                            ratio = 0
+                        if 0.1 <= ratio <= 1.0:
+                            pip_layout['height_ratio'] = ratio
 
                     # ── 服务端复核数字人时长阈值 ──
                     # 前端会禁用生成按钮，但那只是提示；绕过前端（改 DOM / 直接
@@ -1007,10 +1037,11 @@ def index():
             except Exception as e:
                 print(f"[WARN] 写入视频资产记录失败 ({session_id}): {e}")
 
-            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice}")
+            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 模式: {video_mode} | 背景: {studio_bg}")
 
             def _run_task():
-                success = run_generation(upload_path, output_video_path, session_id, voice_config, video_mode=video_mode, **dh_extra_kwargs)
+                success = run_generation(upload_path, output_video_path, session_id, voice_config,
+                                         video_mode=video_mode, studio_bg=studio_bg, **dh_extra_kwargs)
                 _tasks[session_id]["success"] = success
                 try:
                     if success and os.path.isfile(output_video_path):
@@ -1050,10 +1081,12 @@ def index():
         except Exception as e:
             print(f"[WARN] 读取数字人模型清单失败: {e}")
 
+    from ppt2video_engine import STUDIO_BG_PRESETS
     return render_template('index.html', user=user, voices=voices,
                            digital_humans=digital_humans,
                            dh_engines=dh_engines,
                            dh_default_engine=dh_default_engine,
+                           studio_bg_presets=STUDIO_BG_PRESETS,
                            digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 
@@ -1107,7 +1140,9 @@ def api_list_videos():
 @app.route('/preview/<filename>')
 @login_required
 def preview(filename):
+    from ppt2video_engine import STUDIO_BG_PRESETS
     return render_template('preview.html', filename=filename,
+                           studio_bg_presets=STUDIO_BG_PRESETS,
                            digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 @app.route('/download/<filename>')
@@ -1121,30 +1156,71 @@ def download(filename):
 @login_required
 def api_recompose():
     """
-    用已留档的素材，按新的数字人画面比例重新合成成片。
+    用已留档的素材，按新的数字人版式/比例/位置/配色重新合成成片。
 
     纯本地 FFmpeg 操作：复用已生成的数字人产物，**不重新调用云端、不产生费用**。
     输出为新文件（不覆盖原片），便于用户对比后自行取舍。
 
-    表单参数：session_id、height_ratio(0.1~1.0)
+    表单参数：
+      - session_id
+      - layout_style: 'studio'（默认） | 'circle'
+      - studio 模式下传 height_ratio (0.1~1.0)
+      - circle 模式下传 circle_position / circle_bg / circle_ratio
     """
     session_id = (request.form.get('session_id') or '').strip()
-    try:
-        ratio = float(request.form.get('height_ratio', ''))
-    except (TypeError, ValueError):
-        return jsonify({'error': '缺少或非法的 height_ratio'}), 400
     if not session_id:
         return jsonify({'error': '缺少 session_id'}), 400
-    if not (0.1 <= ratio <= 1.0):
-        return jsonify({'error': 'height_ratio 需在 0.1~1.0 之间'}), 400
+
+    from digital_human import DH_PIP_LAYOUT, CIRCLE_POSITIONS, CIRCLE_BG_PRESETS
+    from ppt2video_engine import recompose_with_layout, STUDIO_BG_PRESETS
+
+    layout_style = (request.form.get('layout_style') or 'studio').strip()
+    if layout_style not in ('studio', 'circle'):
+        return jsonify({'error': '非法的 layout_style'}), 400
+
+    studio_bg = None
+    if layout_style == 'circle':
+        c_pos = (request.form.get('circle_position') or 'bottom_right').strip()
+        if c_pos not in CIRCLE_POSITIONS:
+            c_pos = 'bottom_right'
+        c_bg = (request.form.get('circle_bg') or 'soft_blue').strip()
+        if c_bg not in CIRCLE_BG_PRESETS:
+            c_bg = 'soft_blue'
+        try:
+            c_ratio = float(request.form.get('circle_ratio', '0.24') or 0.24)
+        except (TypeError, ValueError):
+            c_ratio = 0.24
+        c_ratio = max(0.14, min(0.40, c_ratio))
+        layout = {
+            **DH_PIP_LAYOUT,
+            'style': 'circle',
+            'circle_position': c_pos,
+            'circle_bg': c_bg,
+            'circle_ratio': c_ratio,
+        }
+        title_suffix = f"圆形·{CIRCLE_POSITIONS[c_pos]}·{CIRCLE_BG_PRESETS[c_bg]['label']}"
+        log_desc = f"style=circle, pos={c_pos}, bg={c_bg}, cr={c_ratio}"
+    else:
+        try:
+            ratio = float(request.form.get('height_ratio', ''))
+        except (TypeError, ValueError):
+            return jsonify({'error': '缺少或非法的 height_ratio'}), 400
+        if not (0.1 <= ratio <= 1.0):
+            return jsonify({'error': 'height_ratio 需在 0.1~1.0 之间'}), 400
+        studio_bg = (request.form.get('studio_bg') or 'tech').strip()
+        if studio_bg not in STUDIO_BG_PRESETS:
+            studio_bg = 'tech'
+        layout = {**DH_PIP_LAYOUT, 'style': 'studio', 'height_ratio': ratio, 'studio_bg': studio_bg}
+        ratio_map = {67: '2/3', 50: '1/2', 33: '1/3'}
+        pct = int(round(ratio * 100))
+        r_label = ratio_map.get(pct, f'{pct}%')
+        bg_label = STUDIO_BG_PRESETS[studio_bg]['label']
+        title_suffix = f"数字人 {r_label}·{bg_label}" if studio_bg != 'tech' else f"数字人 {r_label}"
+        log_desc = f"style=studio, ratio={ratio}, studio_bg={studio_bg}"
 
     try:
-        from digital_human import DH_PIP_LAYOUT
-        from ppt2video_engine import recompose_with_layout
-        layout = {**DH_PIP_LAYOUT, 'height_ratio': ratio}
-        out_name = recompose_with_layout(session_id, layout)
+        out_name = recompose_with_layout(session_id, layout, studio_bg=studio_bg)
     except FileNotFoundError as e:
-        # 素材已被清理，或该任务本就没有数字人
         return jsonify({'error': str(e), 'code': 'assets_unavailable'}), 404
     except Exception as e:
         print(f"[ERROR] 重合成失败: {e}")
@@ -1154,9 +1230,6 @@ def api_recompose():
     try:
         user_id = session['user_id']
         orig = db.get_video_asset_by_session(session_id, user_id=user_id)
-        ratio_map = {67: '2/3', 50: '1/2', 33: '1/3'}
-        pct = int(round(ratio * 100))
-        ratio_label = ratio_map.get(pct, f'{pct}%')
         base_title = (orig.get('title') if orig else session_id)
         recomp_sid = os.path.splitext(out_name)[0]
         out_abs = os.path.join(OUTPUT_FOLDER, out_name)
@@ -1164,7 +1237,7 @@ def api_recompose():
         db.create_video_asset(
             user_id=user_id,
             session_id=recomp_sid,
-            title=f"{base_title} (数字人 {ratio_label})",
+            title=f"{base_title} ({title_suffix})",
             source_filename=(orig.get('source_filename') if orig else ''),
             output_filename=out_name,
             video_mode='presenter',
@@ -1179,7 +1252,7 @@ def api_recompose():
     except Exception as e:
         print(f"[WARN] 记录重合成视频资产失败 ({session_id}): {e}")
 
-    print(f"[OK] [Recompose] {session_id} → {out_name} (ratio={ratio})")
+    print(f"[OK] [Recompose] {session_id} → {out_name} ({log_desc})")
     return jsonify({'filename': out_name,
                     'url': f'/static/outputs/{out_name}',
                     'preview': f'/preview/{out_name}'})
@@ -1197,8 +1270,17 @@ def api_recompose_available(session_id):
         with open(mf, encoding='utf-8') as f:
             m = json.load(f)
         dh_pages = [p['page_num'] for p in m.get('pages', []) if p.get('has_dh')]
-        return jsonify({'available': bool(dh_pages), 'dh_pages': dh_pages,
-                        'current_ratio': (m.get('pip_layout') or {}).get('height_ratio')})
+        pl = m.get('pip_layout') or {}
+        return jsonify({
+            'available': bool(dh_pages),
+            'dh_pages': dh_pages,
+            'current_style': pl.get('style', 'studio'),
+            'current_ratio': pl.get('height_ratio'),
+            'current_studio_bg': m.get('studio_bg', 'tech'),
+            'current_circle_position': pl.get('circle_position', 'bottom_right'),
+            'current_circle_bg': pl.get('circle_bg', 'soft_blue'),
+            'current_circle_ratio': pl.get('circle_ratio', 0.24),
+        })
     except Exception:
         return jsonify({'available': False})
 

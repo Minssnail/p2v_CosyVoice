@@ -28,33 +28,109 @@
             </video>
         </div>
 
-        <!-- 🆕 数字人比例调整（仅当该任务留有可重合成素材时显示） -->
+        <!-- 🆕 数字人版式与比例零费用重合成（仅当该任务留有可重合成素材时显示） -->
         <div id="recompose-panel" class="hidden mb-6 p-5 rounded-xl bg-gray-50 border border-gray-200">
             <div class="flex items-start justify-between mb-3">
                 <div>
-                    <h2 class="font-semibold text-gray-800">调整数字人画面比例</h2>
+                    <h2 class="font-semibold text-gray-800">调整数字人版式与外观（零费用重合成）</h2>
                     <p class="text-xs text-gray-500 mt-1">
                         复用已生成的数字人重新合成，<b>不重新调用云端、不产生费用</b>；结果保存为新文件，原视频保留。
                     </p>
                 </div>
             </div>
-            <div class="grid grid-cols-3 gap-3 mb-4">
-                <button type="button" data-ratio="0.6667"
-                        class="ratio-btn px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
-                    <div class="text-lg font-bold text-gray-700">2/3</div>
-                    <div class="text-xs text-gray-500">三分之二</div>
+
+            <!-- 版式切换 Tab -->
+            <div class="grid grid-cols-2 gap-2.5 mb-4">
+                <button type="button" data-style="studio"
+                        class="recomp-style-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 text-blue-700 text-xs font-bold transition text-center">
+                    🖥️ 演播室半身模式
                 </button>
-                <button type="button" data-ratio="0.5"
-                        class="ratio-btn px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
-                    <div class="text-lg font-bold text-gray-700">1/2</div>
-                    <div class="text-xs text-gray-500">二分之一</div>
-                </button>
-                <button type="button" data-ratio="0.3333"
-                        class="ratio-btn px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
-                    <div class="text-lg font-bold text-gray-700">1/3</div>
-                    <div class="text-xs text-gray-500">三分之一</div>
+                <button type="button" data-style="circle"
+                        class="recomp-style-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white text-gray-700 hover:border-blue-400 text-xs font-bold transition text-center">
+                    ⭕ 圆形头像模式
                 </button>
             </div>
+
+            <!-- 演播室半身模式：学科背景 + 3 档高度比例 + 一键重合成 -->
+            <div id="recomp-studio-box" class="space-y-3 mb-4">
+                {% if studio_bg_presets %}
+                <div>
+                    <div class="text-xs font-semibold text-gray-600 mb-1.5">演播室背景风格</div>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {% for bg_key, bg_info in studio_bg_presets.items() %}
+                        <button type="button" data-sbg="{{ bg_key }}"
+                                class="rc-sbg-btn p-1.5 rounded-xl border-2 {% if bg_key == 'tech' %}border-blue-500 bg-blue-50{% else %}border-gray-200 bg-white hover:border-blue-300{% endif %} transition flex flex-col items-center">
+                            <img src="/static/assets/{{ bg_info.file }}" alt="{{ bg_info.label }}"
+                                 class="w-full aspect-[16/10] object-cover rounded-md border border-gray-100">
+                            <span class="text-[11px] font-semibold text-gray-700 mt-1">{{ bg_info.label }}</span>
+                        </button>
+                        {% endfor %}
+                    </div>
+                </div>
+                {% endif %}
+                <div>
+                    <div class="text-xs font-semibold text-gray-600 mb-1.5">数字人高度占画面比例</div>
+                    <div class="grid grid-cols-3 gap-2.5">
+                        <button type="button" data-ratio="0.6667"
+                                class="ratio-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 transition text-center">
+                            <div class="text-base font-bold text-blue-700">2/3</div>
+                            <div class="text-xs text-blue-600">三分之二</div>
+                        </button>
+                        <button type="button" data-ratio="0.5"
+                                class="ratio-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
+                            <div class="text-base font-bold text-gray-700">1/2</div>
+                            <div class="text-xs text-gray-500">二分之一</div>
+                        </button>
+                        <button type="button" data-ratio="0.3333"
+                                class="ratio-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 transition text-center">
+                            <div class="text-base font-bold text-gray-700">1/3</div>
+                            <div class="text-xs text-gray-500">三分之一</div>
+                        </button>
+                    </div>
+                </div>
+                <button type="button" id="recomp-studio-submit"
+                        class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition shadow-sm">
+                    🖥️ 按以上参数零费用重合成（演播室半身模式）
+                </button>
+            </div>
+
+            <!-- 圆形头像模式：四角位置 + 大小 + 圆内底色 + 一键重合成 -->
+            <div id="recomp-circle-box" class="hidden space-y-3 mb-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <div class="text-xs font-semibold text-gray-600 mb-1.5">头像位置</div>
+                        <div class="grid grid-cols-4 gap-1.5">
+                            <button type="button" data-pos="bottom_right" class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">右下角</button>
+                            <button type="button" data-pos="bottom_left"  class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">左下角</button>
+                            <button type="button" data-pos="top_right"    class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">右上角</button>
+                            <button type="button" data-pos="top_left"     class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">左上角</button>
+                        </div>
+                    </div>
+                    <div>
+                        <div class="text-xs font-semibold text-gray-600 mb-1.5">圆圈大小</div>
+                        <div class="grid grid-cols-3 gap-1.5">
+                            <button type="button" data-cratio="0.28" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">大</button>
+                            <button type="button" data-cratio="0.24" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">中（推荐）</button>
+                            <button type="button" data-cratio="0.20" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">小</button>
+                        </div>
+                    </div>
+                </div>
+                <div>
+                    <div class="text-xs font-semibold text-gray-600 mb-1.5">圆内底色</div>
+                    <div class="grid grid-cols-5 gap-2">
+                        <button type="button" data-cbg="soft_blue"  class="rc-bg-btn p-2 rounded-lg border-2 border-blue-500 bg-blue-50 flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#DCE6F2"></span><span class="text-[11px] font-medium text-gray-700">淡灰蓝</span></button>
+                        <button type="button" data-cbg="warm_ivory" class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#EFE7D8"></span><span class="text-[11px] font-medium text-gray-700">暖米白</span></button>
+                        <button type="button" data-cbg="pure_white" class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#F8FAFC"></span><span class="text-[11px] font-medium text-gray-700">纯净白</span></button>
+                        <button type="button" data-cbg="deep_navy"  class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#1E3250"></span><span class="text-[11px] font-medium text-gray-700">深藏青</span></button>
+                        <button type="button" data-cbg="tech_cyan"  class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#163848"></span><span class="text-[11px] font-medium text-gray-700">科技青</span></button>
+                    </div>
+                </div>
+                <button type="button" id="recomp-circle-submit"
+                        class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition shadow-sm">
+                    ⭕ 按以上参数零费用重合成（圆形头像模式）
+                </button>
+            </div>
+
             <div id="recompose-status" class="text-sm text-gray-600 min-h-[20px]"></div>
         </div>
 
@@ -73,54 +149,153 @@
         const FILENAME = {{ filename | tojson }};
         const SESSION_ID = FILENAME.split('_')[0];
 
-        const panel  = document.getElementById('recompose-panel');
-        const status = document.getElementById('recompose-status');
+        const panel     = document.getElementById('recompose-panel');
+        const status    = document.getElementById('recompose-status');
+        const studioBox = document.getElementById('recomp-studio-box');
+        const circleBox = document.getElementById('recomp-circle-box');
+        const studioSubmit = document.getElementById('recomp-studio-submit');
+        const circleSubmit = document.getElementById('recomp-circle-submit');
 
-        // 先问后端还有没有留档素材，有才显示调整面板
+        const _rcState = {
+            style: 'studio',
+            ratio: '0.6667',
+            studioBg: 'tech',
+            pos: 'bottom_right',
+            cratio: '0.24',
+            cbg: 'soft_blue',
+        };
+
+        function _setStyleTab(style) {
+            _rcState.style = style === 'circle' ? 'circle' : 'studio';
+            document.querySelectorAll('.recomp-style-btn').forEach(b => {
+                const active = b.dataset.style === _rcState.style;
+                b.className = active
+                    ? 'recomp-style-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 text-blue-700 text-xs font-bold transition text-center'
+                    : 'recomp-style-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white text-gray-700 hover:border-blue-400 text-xs font-bold transition text-center';
+            });
+            studioBox.classList.toggle('hidden', _rcState.style === 'circle');
+            circleBox.classList.toggle('hidden', _rcState.style !== 'circle');
+        }
+
+        function _syncGroup(selector, dataKey, val, activeCls, idleCls) {
+            document.querySelectorAll(selector).forEach(b => {
+                b.className = (b.dataset[dataKey] === String(val)) ? activeCls : idleCls;
+            });
+        }
+
+        const POS_ACTIVE  = 'rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
+        const POS_IDLE    = 'rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700';
+        const SIZE_ACTIVE = 'rc-size-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
+        const SIZE_IDLE   = 'rc-size-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700';
+        const BG_ACTIVE   = 'rc-bg-btn p-2 rounded-lg border-2 border-blue-500 bg-blue-50 flex flex-col items-center gap-1';
+        const BG_IDLE     = 'rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1';
+        const SBG_ACTIVE  = 'rc-sbg-btn p-1.5 rounded-xl border-2 border-blue-500 bg-blue-50 transition flex flex-col items-center';
+        const SBG_IDLE    = 'rc-sbg-btn p-1.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-300 transition flex flex-col items-center';
+        const RAT_ACTIVE  = 'ratio-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 text-blue-700 transition text-center';
+        const RAT_IDLE    = 'ratio-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 text-gray-700 transition text-center';
+
+        document.querySelectorAll('.recomp-style-btn').forEach(b =>
+            b.addEventListener('click', () => _setStyleTab(b.dataset.style)));
+        document.querySelectorAll('.rc-sbg-btn').forEach(b =>
+            b.addEventListener('click', () => {
+                _rcState.studioBg = b.dataset.sbg;
+                _syncGroup('.rc-sbg-btn', 'sbg', _rcState.studioBg, SBG_ACTIVE, SBG_IDLE);
+            }));
+        document.querySelectorAll('.ratio-btn').forEach(b =>
+            b.addEventListener('click', () => {
+                _rcState.ratio = b.dataset.ratio;
+                _syncGroup('.ratio-btn', 'ratio', _rcState.ratio, RAT_ACTIVE, RAT_IDLE);
+            }));
+        document.querySelectorAll('.rc-pos-btn').forEach(b =>
+            b.addEventListener('click', () => {
+                _rcState.pos = b.dataset.pos;
+                _syncGroup('.rc-pos-btn', 'pos', _rcState.pos, POS_ACTIVE, POS_IDLE);
+            }));
+        document.querySelectorAll('.rc-size-btn').forEach(b =>
+            b.addEventListener('click', () => {
+                _rcState.cratio = b.dataset.cratio;
+                _syncGroup('.rc-size-btn', 'cratio', _rcState.cratio, SIZE_ACTIVE, SIZE_IDLE);
+            }));
+        document.querySelectorAll('.rc-bg-btn').forEach(b =>
+            b.addEventListener('click', () => {
+                _rcState.cbg = b.dataset.cbg;
+                _syncGroup('.rc-bg-btn', 'cbg', _rcState.cbg, BG_ACTIVE, BG_IDLE);
+            }));
+
+        // 先问后端还有没有留档素材，有才显示调整面板并回显当前版式
         fetch(`/api/recompose/available/${SESSION_ID}`)
             .then(r => r.json())
             .then(d => {
                 if (d.available) {
                     panel.classList.remove('hidden');
-                    status.textContent = `该任务第 ${d.dh_pages.join('、')} 页含数字人，可调整比例。`;
+                    status.textContent = `该任务第 ${d.dh_pages.join('、')} 页含数字人，可零费用切换版式、背景、比例与配色。`;
+                    if (d.current_style) _setStyleTab(d.current_style);
+                    if (d.current_studio_bg) {
+                        _rcState.studioBg = d.current_studio_bg;
+                        _syncGroup('.rc-sbg-btn', 'sbg', _rcState.studioBg, SBG_ACTIVE, SBG_IDLE);
+                    }
+                    if (d.current_ratio) {
+                        const rNum = Number(d.current_ratio);
+                        const nearest = ['0.6667', '0.5', '0.3333'].reduce((a, b) =>
+                            Math.abs(Number(b) - rNum) < Math.abs(Number(a) - rNum) ? b : a
+                        );
+                        _rcState.ratio = nearest;
+                        _syncGroup('.ratio-btn', 'ratio', _rcState.ratio, RAT_ACTIVE, RAT_IDLE);
+                    }
+                    if (d.current_circle_position) {
+                        _rcState.pos = d.current_circle_position;
+                        _syncGroup('.rc-pos-btn', 'pos', _rcState.pos, POS_ACTIVE, POS_IDLE);
+                    }
+                    if (d.current_circle_bg) {
+                        _rcState.cbg = d.current_circle_bg;
+                        _syncGroup('.rc-bg-btn', 'cbg', _rcState.cbg, BG_ACTIVE, BG_IDLE);
+                    }
+                    if (d.current_circle_ratio) {
+                        _rcState.cratio = String(d.current_circle_ratio);
+                        _syncGroup('.rc-size-btn', 'cratio', _rcState.cratio, SIZE_ACTIVE, SIZE_IDLE);
+                    }
                 }
             })
             .catch(() => {});
 
-        document.querySelectorAll('.ratio-btn').forEach(btn => {
-            btn.addEventListener('click', async () => {
-                const ratio = btn.dataset.ratio;
-                document.querySelectorAll('.ratio-btn').forEach(b => {
-                    b.disabled = true;
-                    b.classList.add('opacity-50', 'cursor-not-allowed');
-                });
-                btn.classList.remove('opacity-50');
-                btn.classList.add('border-blue-500', 'bg-blue-50');
-                status.innerHTML = '⏳ 正在用已有素材重新合成，请稍候（不产生费用）...';
+        async function _doRecompose(fd) {
+            const btns = document.querySelectorAll('#recomp-studio-submit, #recomp-circle-submit');
+            btns.forEach(b => { b.disabled = true; b.classList.add('opacity-50', 'cursor-not-allowed'); });
+            status.innerHTML = '⏳ 正在用已有素材重新合成，请稍候（不产生费用）...';
+            try {
+                const resp = await fetch('/api/recompose', { method: 'POST', body: fd });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data.error || '重合成失败');
 
-                try {
-                    const fd = new FormData();
-                    fd.append('session_id', SESSION_ID);
-                    fd.append('height_ratio', ratio);
-                    const resp = await fetch('/api/recompose', { method: 'POST', body: fd });
-                    const data = await resp.json();
-                    if (!resp.ok) throw new Error(data.error || '重合成失败');
+                const video = document.getElementById('result-video');
+                document.getElementById('result-source').src = data.url + '?t=' + Date.now();
+                video.load();
+                document.getElementById('download-link').href = '/download/' + data.filename;
+                status.innerHTML = `✅ 已重新合成：<code class="text-xs">${data.filename}</code>（原视频仍保留，已同步到「我的视频」）`;
+            } catch (e) {
+                status.innerHTML = `❌ ${e.message}`;
+            } finally {
+                btns.forEach(b => { b.disabled = false; b.classList.remove('opacity-50', 'cursor-not-allowed'); });
+            }
+        }
 
-                    // 换源并强制重载，加时间戳避开浏览器缓存
-                    const video = document.getElementById('result-video');
-                    document.getElementById('result-source').src = data.url + '?t=' + Date.now();
-                    video.load();
-                    document.getElementById('download-link').href = '/download/' + data.filename;
-                    status.innerHTML = `✅ 已重新合成：<code class="text-xs">${data.filename}</code>（原视频仍保留）`;
-                } catch (e) {
-                    status.innerHTML = `❌ ${e.message}`;
-                } finally {
-                    document.querySelectorAll('.ratio-btn').forEach(b => {
-                        b.disabled = false;
-                        b.classList.remove('opacity-50', 'cursor-not-allowed');
-                    });
-                }
-            });
+        studioSubmit?.addEventListener('click', () => {
+            const fd = new FormData();
+            fd.append('session_id', SESSION_ID);
+            fd.append('layout_style', 'studio');
+            fd.append('height_ratio', _rcState.ratio);
+            fd.append('studio_bg', _rcState.studioBg);
+            _doRecompose(fd);
+        });
+
+        circleSubmit?.addEventListener('click', () => {
+            const fd = new FormData();
+            fd.append('session_id', SESSION_ID);
+            fd.append('layout_style', 'circle');
+            fd.append('circle_position', _rcState.pos);
+            fd.append('circle_ratio', _rcState.cratio);
+            fd.append('circle_bg', _rcState.cbg);
+            _doRecompose(fd);
         });
     </script>
 

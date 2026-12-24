@@ -193,9 +193,30 @@ COSYVOICE_API_URLS = []  # 初始为空，任务启动时会通过 _discover_cos
 
 MAX_RENDER_CONCURRENT = 8
 
-# 背景图路径
+# 背景图路径与多学科演播室预设
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BACKGROUND_IMAGE_PATH = os.path.join(BASE_DIR, 'static', 'assets', 'bg_tech.png')
+
+STUDIO_BG_PRESETS = {
+    "tech":       {"label": "科技前沿", "desc": "计算机 / AI / 工科", "file": "bg_tech.png"},
+    "humanities": {"label": "书香人文", "desc": "文学 / 历史 / 外语 / 教育", "file": "bg_humanities.png"},
+    "business":   {"label": "经管商务", "desc": "经管 / 金融 / 法学 / 企培", "file": "bg_business.png"},
+    "medical":    {"label": "医学健康", "desc": "医学 / 护理 / 生物 / 科普", "file": "bg_medical.png"},
+    "art":        {"label": "艺术展厅", "desc": "设计 / 艺术 / 新媒体 / 美育", "file": "bg_art.png"},
+    "classroom":  {"label": "校园教室", "desc": "常规课堂 / 基础学科 / 教研", "file": "bg_classroom.png"},
+    "party":      {"label": "党建思政", "desc": "思政课 / 党建专题 / 宣讲", "file": "bg_party.png"},
+}
+
+
+def resolve_studio_bg_path(studio_bg="tech"):
+    """将预设 ID 解析为演播室背景图绝对路径，非法或缺失时回退到默认科技背景。"""
+    key = (studio_bg or "tech").strip()
+    preset = STUDIO_BG_PRESETS.get(key)
+    if preset:
+        candidate = os.path.join(BASE_DIR, 'static', 'assets', preset['file'])
+        if os.path.isfile(candidate):
+            return candidate
+    return BACKGROUND_IMAGE_PATH
 
 # 🎯 精准屏幕布局 (用户手工测量数据)
 SCREEN_LAYOUT = {
@@ -246,7 +267,7 @@ RECOMPOSE_DIR = os.path.join(BASE_DIR, 'static', 'outputs', 'recompose')
 
 
 def _save_recompose_manifest(session_id, output_video_path, slides_data,
-                             dh_results, dh_pages, video_mode, pip_layout):
+                             dh_results, dh_pages, video_mode, pip_layout, studio_bg="tech"):
     """把重合成所需的素材与元信息留档到 static/outputs/recompose/<session_id>/。"""
     sess_dir = os.path.join(RECOMPOSE_DIR, session_id)
     img_dir = os.path.join(sess_dir, 'images')
@@ -279,6 +300,7 @@ def _save_recompose_manifest(session_id, output_video_path, slides_data,
         'session_id': session_id,
         'output': os.path.basename(output_video_path),
         'video_mode': video_mode,
+        'studio_bg': studio_bg if studio_bg in STUDIO_BG_PRESETS else 'tech',
         'dh_pages': dh_pages,
         'pip_layout': pip_layout,
         'created_at': _time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -290,7 +312,7 @@ def _save_recompose_manifest(session_id, output_video_path, slides_data,
     return manifest
 
 
-def recompose_with_layout(session_id, pip_layout, output_path=None):
+def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=None):
     """
     用留档素材重新合成成片（同步执行，不涉及任何云端调用、不产生费用）。
 
@@ -319,6 +341,11 @@ def recompose_with_layout(session_id, pip_layout, output_path=None):
     os.makedirs(work, exist_ok=True)
 
     video_mode = manifest.get('video_mode', 'presenter')
+    is_circle = (pip_layout or {}).get('style') == 'circle'
+    base_slide_mode = "default" if is_circle else "studio"
+    bg_key = (studio_bg or (pip_layout or {}).get('studio_bg') or manifest.get('studio_bg') or 'tech').strip()
+    if bg_key not in STUDIO_BG_PRESETS:
+        bg_key = 'tech'
     seg_paths = []
 
     async def _render_all():
@@ -330,22 +357,24 @@ def recompose_with_layout(session_id, pip_layout, output_path=None):
             seg = os.path.join(work, f"seg_{p['page_num']}.mp4")
             if p.get('has_dh') and os.path.isfile(p.get('avatar_video') or '') \
                                and os.path.isfile(p.get('alpha_matte') or ''):
-                # 数字人页：先渲演播室底层，再按新布局叠加数字人
-                studio = os.path.join(work, f"studio_{p['page_num']}.mp4")
-                await render_slide_video(p['image'], p['audio'], studio, video_mode="studio")
-                if os.path.exists(studio):
+                # 数字人页：圆形模式用全屏 PPT 作底层，演播室模式用演播室视频作底层
+                base_vid = os.path.join(work, f"base_{p['page_num']}.mp4")
+                await render_slide_video(p['image'], p['audio'], base_vid,
+                                         video_mode=base_slide_mode, studio_bg=bg_key)
+                if os.path.exists(base_vid):
                     composite_pip(ppt_image=None,
                                   avatar_video=p['avatar_video'],
                                   alpha_matte=p['alpha_matte'],
                                   audio_path=p['audio'],
                                   output_path=seg,
                                   layout=pip_layout,
-                                  base_video=studio)
-                    os.remove(studio)
+                                  base_video=base_vid)
+                    os.remove(base_vid)
             else:
-                # 非数字人页：布局变化与它无关，按原模式重渲即可
-                mode = "studio" if video_mode == "presenter" else video_mode
-                await render_slide_video(p['image'], p['audio'], seg, video_mode=mode)
+                # 非数字人页：与数字人页底层分辨率保持一致，确保 concat -c copy 无缝拼接
+                mode = base_slide_mode if video_mode == "presenter" else video_mode
+                await render_slide_video(p['image'], p['audio'], seg,
+                                         video_mode=mode, studio_bg=bg_key)
             if os.path.exists(seg):
                 seg_paths.append(seg)
 
@@ -354,8 +383,18 @@ def recompose_with_layout(session_id, pip_layout, output_path=None):
         raise FileNotFoundError("没有可用于重合成的页面素材")
 
     if not output_path:
-        ratio = (pip_layout or {}).get('height_ratio')
-        tag = f"r{int(round(float(ratio) * 100))}" if ratio else "recomposed"
+        if is_circle:
+            pos_abbr = {
+                'bottom_right': 'br', 'bottom_left': 'bl',
+                'top_right': 'tr', 'top_left': 'tl',
+            }.get((pip_layout or {}).get('circle_position', 'bottom_right'), 'br')
+            cbg_key = (pip_layout or {}).get('circle_bg', 'soft_blue')
+            cr = int(round(float((pip_layout or {}).get('circle_ratio') or 0.24) * 100))
+            tag = f"c_{pos_abbr}_{cbg_key}_{cr}"
+        else:
+            ratio = (pip_layout or {}).get('height_ratio')
+            r_tag = f"r{int(round(float(ratio) * 100))}" if ratio else "recomposed"
+            tag = f"{r_tag}_{bg_key}" if bg_key != 'tech' else r_tag
         output_path = os.path.join(
             os.path.dirname(os.path.join(BASE_DIR, 'static', 'outputs', 'x')),
             f"{session_id}_{tag}_output.mp4")
@@ -605,6 +644,54 @@ async def _unregister_speaker(speaker_id, api_urls=None):
     # 并发删除所有实例上的音色
     tasks = [_delete_single(api_url) for api_url in target_urls]
     await asyncio.gather(*tasks)
+
+_CN_DIGITS = str.maketrans("0123456789", "零一二三四五六七八九")
+_YEAR_DURATION_SUFFIX = (
+    "前", "后", "来", "历史", "文化", "文明", "左右", "以上", "以下", "时间", "岁月", "历程"
+)
+
+
+def _normalize_years_for_tts(text: str) -> str:
+    """将讲稿中的 4 位阿拉伯数字年份规范化为逐字中文读法，避免 TTS 按基数词朗读。
+
+    例：
+      '1957 年'        -> '一九五七年'
+      '2026年3月'      -> '二零二六年3月'
+      '1957-1960年'    -> '一九五七至一九六零年'
+      '2025-2026学年'  -> '二零二五至二零二六学年'
+      '2000年前'       -> '2000年前'（保留时长表述，不误转）
+    """
+    if not text:
+        return text
+    import re
+
+    def _to_cn(y: str) -> str:
+        return y.translate(_CN_DIGITS)
+
+    # 1. 年份区间/并列：1957-1960年、1957~1960年、2025-2026学年、1957、1958年
+    def _repl_range(m):
+        y1, sep, y2, unit = m.group(1), m.group(2), m.group(3), m.group(4)
+        cn_sep = "至" if sep in ("-", "—", "–", "~", "～", "/") else sep
+        return f"{_to_cn(y1)}{cn_sep}{_to_cn(y2)}{unit}"
+
+    text = re.sub(
+        r"(?<!\d)([12]\d{3})\s*([-—–~～/至到、和与及])\s*([12]\d{3})\s*(学年|年度|年)",
+        _repl_range,
+        text,
+    )
+
+    # 2. 单个 4 位年份（1000~2999，允许数字与“年”之间有空格）
+    def _repl_single(m):
+        y = m.group(1)
+        if y in ("1000", "2000"):
+            after = text[m.end():]
+            if any(after.startswith(s) for s in _YEAR_DURATION_SUFFIX):
+                return m.group(0)
+        return f"{_to_cn(y)}年"
+
+    text = re.sub(r"(?<!\d)([12]\d{3})\s*年", _repl_single, text)
+    return text
+
 
 def _split_long_text(text, max_length=200):
     """
@@ -1102,17 +1189,19 @@ def build_random_filter(duration):
     else: vf = f"boxblur=luma_radius=20:luma_power=1:enable='between(t,0,0.5)+between(t,{duration-0.5},{duration})',fade=t=in:st=0:d=0.5,fade=t=out:st={duration-0.5}:d=0.5"
     return vf, chosen
 
-# --- 4. 渲染单页 (支持多模式) ---
-async def render_slide_video(img_path, audio_path, output_video_path, video_mode="studio", effect_override=None):
+# --- 4. 渲染单页 (支持多模式与多学科演播室背景) ---
+async def render_slide_video(img_path, audio_path, output_video_path, video_mode="studio",
+                             effect_override=None, studio_bg="tech"):
     if os.path.exists(output_video_path): os.remove(output_video_path)
     duration = get_audio_duration(audio_path)
     raw_effect_filter, _ = build_random_filter(duration)
 
     cmd = []
     
-    # 🌟 模式一：演播室模式 (叠加背景)
+    # 🌟 模式一：演播室模式 (叠加学科背景)
     if video_mode == "studio":
-        if not os.path.exists(BACKGROUND_IMAGE_PATH): return None
+        bg_path = resolve_studio_bg_path(studio_bg)
+        if not os.path.exists(bg_path): return None
         w, h = SCREEN_LAYOUT['w'], SCREEN_LAYOUT['h']
         x, y = SCREEN_LAYOUT['x'], SCREEN_LAYOUT['y']
         
@@ -1123,7 +1212,7 @@ async def render_slide_video(img_path, audio_path, output_video_path, video_mode
         )
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-i", BACKGROUND_IMAGE_PATH,
+            "-loop", "1", "-i", bg_path,
             "-loop", "1", "-i", img_path,
             "-i", audio_path,
             "-filter_complex", filter_complex,
@@ -1160,7 +1249,8 @@ async def render_slide_video(img_path, audio_path, output_video_path, video_mode
 # --- 主任务 (带进度回调) ---
 async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name, video_mode, session_id,
                               dh_pages=None, digital_human_photo=None, pose_assignments=None,
-                              dh_provider='echomimic', pip_layout=None, dh_engine=None, dh_expressiveness=None):
+                              dh_provider='echomimic', pip_layout=None, dh_engine=None, dh_expressiveness=None,
+                              studio_bg="tech"):
     total_slides = 0
 
     # 动态选择语音引擎与实例设置
@@ -1321,7 +1411,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     for i, slide in enumerate(prs.slides):
         idx = i + 1
         notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide and slide.notes_slide.notes_text_frame else ""
-        notes = notes.replace('\n', '，').strip()
+        notes = _normalize_years_for_tts(notes.replace('\n', '，').strip())
         img, aud, vid = os.path.join(img_dir, f"{idx}.png"), os.path.join(temp_dir, f"audio_{idx}.wav"), os.path.join(vid_dir, f"seg_{idx}.mp4")
         if not os.path.exists(img): continue
         slides_data.append({"img": img, "aud": aud, "vid": vid, "notes": notes})
@@ -1709,45 +1799,45 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
             if not os.path.exists(d['aud']): return None
 
             # presenter模式：按页独立决定渲染方式
+            dh_base_mode = "default" if (pip_layout or {}).get("style") == "circle" else "studio"
             if video_mode == "presenter" and idx in dh_results:
-                # 选中页面：演播室模式 + 数字人叠加
+                # 选中页面：圆形头像模式用全屏 PPT 作底图；演播室半身模式用 studio 作底图
                 try:
                     from digital_human import composite_pip
-                    # 先按studio模式渲染底图
-                    studio_vid = d['vid'].replace('.mp4', '_studio.mp4')
-                    await render_slide_video(d['img'], d['aud'], studio_vid, video_mode="studio")
-                    if os.path.exists(studio_vid):
-                        # 叠加数字人到演播室视频上
+                    base_vid = d['vid'].replace('.mp4', '_base.mp4')
+                    await render_slide_video(d['img'], d['aud'], base_vid,
+                                             video_mode=dh_base_mode, studio_bg=studio_bg)
+                    if os.path.exists(base_vid):
                         composite_pip(
-                            ppt_image=None,  # 使用视频而非静态图
+                            ppt_image=None,
                             avatar_video=dh_results[idx].get('video_path', ''),
                             alpha_matte=dh_results[idx].get('matte_path', ''),
                             audio_path=d['aud'],
                             output_path=d['vid'],
                             layout=pip_layout,
-                            base_video=studio_vid  # 使用演播室视频作为底层
+                            base_video=base_vid
                         )
-                        # 清理临时studio视频
-                        if os.path.exists(studio_vid):
-                            os.remove(studio_vid)
+                        if os.path.exists(base_vid):
+                            os.remove(base_vid)
                         result = d['vid'] if os.path.exists(d['vid']) else None
                     else:
                         result = None
                 except Exception as e:
-                    print(f"[WARN] 第{idx+1}页数字人合成失败: {e}，回退到studio模式")
-                    result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="studio")
+                    print(f"[WARN] 第{idx+1}页数字人合成失败: {e}，回退到 {dh_base_mode} 模式")
+                    result = await render_slide_video(d['img'], d['aud'], d['vid'],
+                                                      video_mode=dh_base_mode, studio_bg=studio_bg)
             elif video_mode == "presenter" and dh_pages and (idx + 1) in dh_pages:
-                # 选中了数字人但生成失败的页面：保持演播室画面（只是没有数字人），
-                # 不要掉到全屏——否则一次云端故障会让整页画风突变，且用户很难
-                # 从成片看出"这页数字人失败了"还以为是布局本来就是全屏
-                print(f"[WARN] 第{idx+1}页数字人缺失，按演播室模式渲染（无数字人）")
-                result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="studio")
+                # 选中了数字人但生成失败的页面：保持对应底图画风（无数字人）
+                print(f"[WARN] 第{idx+1}页数字人缺失，按 {dh_base_mode} 模式渲染（无数字人）")
+                result = await render_slide_video(d['img'], d['aud'], d['vid'],
+                                                  video_mode=dh_base_mode, studio_bg=studio_bg)
             elif video_mode == "presenter":
                 # 未选中页面：全屏模式
                 result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="default")
             else:
                 # 其他模式：原有逻辑
-                result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode=video_mode)
+                result = await render_slide_video(d['img'], d['aud'], d['vid'],
+                                                  video_mode=video_mode, studio_bg=studio_bg)
 
             render_done += 1
             update_progress(session_id, "render", render_done, total_slides,
@@ -1779,7 +1869,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     if dh_results:
         try:
             _save_recompose_manifest(session_id, output_video_path, slides_data,
-                                     dh_results, dh_pages, video_mode, pip_layout)
+                                     dh_results, dh_pages, video_mode, pip_layout, studio_bg=studio_bg)
         except Exception as e:
             print(f"[WARN] 重合成素材保存失败（不影响本次成片）: {e}")
 

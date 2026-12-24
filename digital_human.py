@@ -352,20 +352,10 @@ def _probe_video_height(path: str) -> int | None:
         return None
 
 
-def detect_person_vertical_bounds(alpha_matte: str, sample_frames: int = 60) -> tuple[int, int] | None:
+def detect_person_bbox(alpha_matte: str, sample_frames: int = 60) -> tuple[int, int, int, int] | None:
     """
-    在 alpha 蒙版上求「人物」的垂直范围，返回 (top_y, height)。
-
-    为什么需要它：数字人源视频（HeyGen fit=contain）里，人物并不铺满画面——
-    上下常留有大片透明边。实测一段 720×1280 的产物，人物只占 21.9%~83.8%，
-    底部有 15.9% 的空白。此时即便把「视频边框」对齐到画面底边，人物看起来
-    仍然悬空，因为悬空的是那截空白。必须先把空白裁掉，人物才能真正贴地。
-
-    用 cropdetect 扫描蒙版（人物=白、背景=黑）取包围盒，reset=0 让多帧结果取
-    并集，避免人物在片中移动时被裁到。
-
-    Returns:
-        (top_y, height) 或 None（检测失败时由调用方回退为不裁剪）
+    在 alpha 蒙版上求「人物」的完整包围盒，返回 (x, y, w, h)。
+    用 cropdetect reset=0 对多帧取并集，避免人物移动时被裁到。
     """
     if not alpha_matte or not os.path.isfile(alpha_matte):
         return None
@@ -378,17 +368,211 @@ def detect_person_vertical_bounds(alpha_matte: str, sample_frames: int = 60) -> 
             errors="replace", timeout=120,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        print(f"[DigitalHuman] ⚠️ 人物边界检测失败({e})，按不裁剪处理")
+        print(f"[DigitalHuman] ⚠️ 人物包围盒检测失败({e})，按不裁剪处理")
         return None
 
-    # cropdetect 把结果打在 stderr，形如 "... crop=720:1078:0:0"
     matches = re.findall(r"crop=(\d+):(\d+):(-?\d+):(-?\d+)", proc.stderr or "")
     if not matches:
         return None
     w, h, x, y = (int(v) for v in matches[-1])
-    if h <= 0 or y < 0:
+    if w <= 0 or h <= 0 or x < 0 or y < 0:
         return None
+    return x, y, w, h
+
+
+def detect_person_vertical_bounds(alpha_matte: str, sample_frames: int = 60) -> tuple[int, int] | None:
+    """
+    在 alpha 蒙版上求「人物」的垂直范围，返回 (top_y, height)。
+    """
+    bbox = detect_person_bbox(alpha_matte, sample_frames=sample_frames)
+    if not bbox:
+        return None
+    _, y, _, h = bbox
     return y, h
+
+
+def _probe_video_size(video_path: str) -> tuple[int, int] | None:
+    """用 ffprobe 读取首个视频流的 (width, height)。"""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0",
+             video_path],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        parts = (r.stdout or "").strip().splitlines()[0].split(",")
+        return int(parts[0]), int(parts[1])
+    except (ValueError, IndexError, subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+
+
+# ================= ⭕ 圆形头像模式配置与素材 =================
+
+CIRCLE_POSITIONS = {
+    "bottom_right": "右下角",
+    "bottom_left":  "左下角",
+    "top_right":    "右上角",
+    "top_left":     "左上角",
+}
+
+CIRCLE_BG_PRESETS = {
+    "soft_blue":  {"label": "淡灰蓝", "inner": (238, 243, 249), "outer": (210, 222, 236), "swatch": "#DCE6F2", "ring": (255, 255, 255, 238)},
+    "warm_ivory": {"label": "暖米白", "inner": (250, 246, 238), "outer": (234, 224, 206), "swatch": "#EFE7D8", "ring": (255, 255, 255, 238)},
+    "pure_white": {"label": "纯净白", "inner": (255, 255, 255), "outer": (239, 243, 248), "swatch": "#F8FAFC", "ring": (226, 232, 240, 240)},
+    "deep_navy":  {"label": "深藏青", "inner": (37, 59, 94),    "outer": (20, 34, 56),    "swatch": "#1E3250", "ring": (255, 255, 255, 220)},
+    "tech_cyan":  {"label": "科技青", "inner": (27, 66, 84),    "outer": (14, 37, 51),    "swatch": "#163848", "ring": (125, 211, 252, 215)},
+}
+
+
+def _prepare_circle_assets(diameter: int, bg_key: str) -> tuple[str, str, str]:
+    """生成并缓存圆形抗锯齿遮罩、径向渐变圆底与精致外圈描边环。"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    bg_key = bg_key if bg_key in CIRCLE_BG_PRESETS else "soft_blue"
+    preset = CIRCLE_BG_PRESETS[bg_key]
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "outputs", "_circle_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+
+    mask_path = os.path.join(cache_dir, f"mask_{diameter}.png")
+    bg_path   = os.path.join(cache_dir, f"bg_{diameter}_{bg_key}.png")
+    ring_path = os.path.join(cache_dir, f"ring_{diameter}_{bg_key}.png")
+
+    S = 4
+    DS = diameter * S
+
+    if not os.path.isfile(mask_path):
+        mask_hi = Image.new("L", (DS, DS), 0)
+        ImageDraw.Draw(mask_hi).ellipse((S * 2, S * 2, DS - S * 2, DS - S * 2), fill=255)
+        mask_hi.resize((diameter, diameter), Image.LANCZOS).save(mask_path)
+
+    if not os.path.isfile(bg_path):
+        yy, xx = np.mgrid[0:diameter, 0:diameter]
+        dist = np.sqrt((xx - diameter / 2.0) ** 2 + (yy - diameter * 0.42) ** 2) / (diameter * 0.65)
+        dist = np.clip(dist, 0.0, 1.0)
+        c_in = np.array(preset["inner"], dtype=np.float32)
+        c_out = np.array(preset["outer"], dtype=np.float32)
+        grad = (c_in * (1.0 - dist[..., None]) + c_out * dist[..., None]).astype(np.uint8)
+        Image.fromarray(grad, mode="RGB").save(bg_path)
+
+    if not os.path.isfile(ring_path):
+        ring_hi = Image.new("RGBA", (DS, DS), (0, 0, 0, 0))
+        border_w = max(2, int(round(diameter * 0.015))) * S
+        ImageDraw.Draw(ring_hi).ellipse(
+            (S * 2, S * 2, DS - S * 2, DS - S * 2),
+            outline=preset["ring"],
+            width=border_w,
+        )
+        ring_hi.resize((diameter, diameter), Image.LANCZOS).save(ring_path)
+
+    return mask_path, bg_path, ring_path
+
+
+def _composite_circle_pip(
+    bg_input: str,
+    avatar_video: str,
+    alpha_matte: str,
+    audio_path: str,
+    output_path: str,
+    cfg: dict,
+    is_base_video: bool,
+) -> str:
+    """
+    圆形头像模式合成：将数字人以头肩近景居中嵌入抗锯齿圆形画框，
+    叠加到全屏 PPT 的四个角落之一（支持多配色圆底与自适应尺寸）。
+    """
+    t0 = time.time()
+    canvas_size = _probe_video_size(bg_input) or (1920, 1080)
+    canvas_w, canvas_h = canvas_size
+
+    circle_ratio = float(cfg.get("circle_ratio") or 0.24)
+    circle_ratio = max(0.14, min(0.40, circle_ratio))
+    D = max(120, int(canvas_h * circle_ratio) // 2 * 2)
+
+    position = cfg.get("circle_position", "bottom_right")
+    if position not in CIRCLE_POSITIONS:
+        position = "bottom_right"
+    bg_key = cfg.get("circle_bg", "soft_blue")
+    if bg_key not in CIRCLE_BG_PRESETS:
+        bg_key = "soft_blue"
+
+    margin_x = max(16, int(canvas_w * 0.022))
+    margin_y = max(16, int(canvas_h * 0.028))
+
+    if position == "bottom_right":
+        ox, oy = f"W-w-{margin_x}", f"H-h-{margin_y}"
+    elif position == "bottom_left":
+        ox, oy = f"{margin_x}", f"H-h-{margin_y}"
+    elif position == "top_right":
+        ox, oy = f"W-w-{margin_x}", f"{margin_y}"
+    else:  # top_left
+        ox, oy = f"{margin_x}", f"{margin_y}"
+
+    # 自适应头肩正方形裁切（兼容远景半身与近景头肩）
+    src_size = _probe_video_size(avatar_video) or (720, 1280)
+    src_w, src_h = src_size
+    bbox = detect_person_bbox(alpha_matte)
+    if bbox:
+        bx, by, bw, bh = bbox
+        side = min(src_w, src_h, max(int(bw * 0.94), int(bh * 0.62)))
+        side = max(120, side // 2 * 2)
+        cx = bx + bw // 2
+        crop_x = max(0, min(src_w - side, cx - side // 2))
+        crop_y = max(0, min(src_h - side, by - int(side * 0.10)))
+    else:
+        side = min(src_w, src_h) // 2 * 2
+        crop_x = (src_w - side) // 2
+        crop_y = max(0, int(src_h * 0.18))
+
+    mask_path, cbg_path, ring_path = _prepare_circle_assets(D, bg_key)
+
+    print(f"[DigitalHuman] ⭕ 圆形头像合成开始: D={D}px ({circle_ratio:.0%}), "
+          f"位置={CIRCLE_POSITIONS[position]}, 底色={CIRCLE_BG_PRESETS[bg_key]['label']}, "
+          f"头肩裁切={side}x{side}@{crop_x},{crop_y}")
+
+    fc = (
+        f"[2:v][3:v]alphamerge,crop={side}:{side}:{crop_x}:{crop_y},"
+        f"scale={D}:{D}:flags=lanczos[person];"
+        f"[1:v][person]overlay=0:0:shortest=1,format=rgba[boxed];"
+        f"[boxed][4:v]alphamerge[circled];"
+        f"[0:v][circled]overlay={ox}:{oy}:shortest=1[with_dh];"
+        f"[with_dh][5:v]overlay={ox}:{oy}[vout]"
+    )
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if is_base_video:
+        cmd.extend(["-i", bg_input])
+    else:
+        cmd.extend(["-loop", "1", "-i", bg_input])
+    cmd.extend([
+        "-loop", "1", "-i", cbg_path,     # 1: 圆内渐变底色
+        "-i", avatar_video,               # 2: 数字人彩色轨
+        "-i", alpha_matte,                # 3: 数字人 Alpha 蒙版
+        "-loop", "1", "-i", mask_path,    # 4: 圆形抗锯齿遮罩
+        "-loop", "1", "-i", ring_path,    # 5: 外圈细描边
+        "-i", audio_path,                 # 6: 音频
+        "-filter_complex", fc,
+        "-map", "[vout]", "-map", "6:a",
+        "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "5M", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-shortest",
+        output_path,
+    ])
+
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    except subprocess.CalledProcessError as e:
+        # 硬编不可用时回退 libx264
+        print(f"[DigitalHuman] ⚠️ h264_nvenc 圆形合成失败，尝试 libx264 回退: {(e.stderr or '')[-200:]}")
+        cmd_sw = [x if x != "h264_nvenc" else "libx264" for x in cmd]
+        cmd_sw = [x if x != "p4" else "veryfast" for x in cmd_sw]
+        subprocess.run(cmd_sw, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+
+    if not os.path.isfile(output_path):
+        raise RuntimeError(f"圆形头像合成未产出文件: {output_path}")
+    size_mb = os.path.getsize(output_path) / (1024 * 1024)
+    print(f"[DigitalHuman] ✅ 圆形头像合成完成: {output_path} ({size_mb:.1f}MB, {time.time() - t0:.1f}s)")
+    return output_path
 
 
 def _download_file(url: str, local_path: str):
@@ -528,6 +712,20 @@ def composite_pip(
             raise FileNotFoundError(f"{label}文件不存在: {fpath}")
 
     cfg = layout or DH_PIP_LAYOUT
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+
+    # 圆形头像模式分流
+    if cfg.get("style") == "circle":
+        return _composite_circle_pip(
+            bg_input=bg_input,
+            avatar_video=avatar_video,
+            alpha_matte=alpha_matte,
+            audio_path=audio_path,
+            output_path=output_path,
+            cfg=cfg,
+            is_base_video=bool(base_video),
+        )
+
     aw = cfg.get("avatar_width", 480)
     ah = cfg.get("avatar_height", 1080)
     px = cfg.get("padding_x", 20)
