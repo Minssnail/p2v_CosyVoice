@@ -834,6 +834,22 @@ def index():
             if studio_bg not in STUDIO_BG_PRESETS:
                 studio_bg = 'tech'
 
+            # 是否自动配硬字幕（默认关闭，用户勾选时开启）
+            enable_subtitles = request.form.get('enable_subtitles', '').strip().lower() in ('1', 'true', 'on', 'yes')
+
+            # 语速与语气风格参数（白名单 + 范围限制）
+            from ppt2video_engine import TTS_STYLE_PRESETS
+            try:
+                tts_speed = float(request.form.get('tts_speed', '1.0') or 1.0)
+            except (TypeError, ValueError):
+                tts_speed = 1.0
+            tts_speed = round(max(0.7, min(1.5, tts_speed)), 2)
+
+            tts_style = (request.form.get('tts_style', 'default') or 'default').strip()
+            if tts_style not in TTS_STYLE_PRESETS:
+                tts_style = 'default'
+            tts_style_custom = (request.form.get('tts_style_custom', '') or '').strip()[:80]
+
             # 数字人相关参数提取（仅在功能启用时）
             dh_extra_kwargs = {}
             if DIGITAL_HUMAN_ENABLED:
@@ -1037,11 +1053,14 @@ def index():
             except Exception as e:
                 print(f"[WARN] 写入视频资产记录失败 ({session_id}): {e}")
 
-            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 模式: {video_mode} | 背景: {studio_bg}")
+            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 模式: {video_mode} | 背景: {studio_bg} | 硬字幕: {enable_subtitles} | 语速: {tts_speed}x | 语气: {tts_style_custom or tts_style}")
 
             def _run_task():
                 success = run_generation(upload_path, output_video_path, session_id, voice_config,
-                                         video_mode=video_mode, studio_bg=studio_bg, **dh_extra_kwargs)
+                                         video_mode=video_mode, studio_bg=studio_bg,
+                                         enable_subtitles=enable_subtitles,
+                                         tts_speed=tts_speed, tts_style=tts_style,
+                                         tts_style_custom=tts_style_custom, **dh_extra_kwargs)
                 _tasks[session_id]["success"] = success
                 try:
                     if success and os.path.isfile(output_video_path):
@@ -1081,12 +1100,13 @@ def index():
         except Exception as e:
             print(f"[WARN] 读取数字人模型清单失败: {e}")
 
-    from ppt2video_engine import STUDIO_BG_PRESETS
+    from ppt2video_engine import STUDIO_BG_PRESETS, TTS_STYLE_PRESETS
     return render_template('index.html', user=user, voices=voices,
                            digital_humans=digital_humans,
                            dh_engines=dh_engines,
                            dh_default_engine=dh_default_engine,
                            studio_bg_presets=STUDIO_BG_PRESETS,
+                           tts_style_presets=TTS_STYLE_PRESETS,
                            digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 
@@ -1178,6 +1198,13 @@ def api_recompose():
     if layout_style not in ('studio', 'circle'):
         return jsonify({'error': '非法的 layout_style'}), 400
 
+    # 硬字幕选项：前端显式传参则按传参切换，未传时保持原任务设置
+    sub_raw = request.form.get('enable_subtitles')
+    if sub_raw is None or sub_raw == '':
+        enable_subtitles = None
+    else:
+        enable_subtitles = sub_raw.strip().lower() in ('1', 'true', 'on', 'yes')
+
     studio_bg = None
     if layout_style == 'circle':
         c_pos = (request.form.get('circle_position') or 'bottom_right').strip()
@@ -1218,8 +1245,15 @@ def api_recompose():
         title_suffix = f"数字人 {r_label}·{bg_label}" if studio_bg != 'tech' else f"数字人 {r_label}"
         log_desc = f"style=studio, ratio={ratio}, studio_bg={studio_bg}"
 
+    if enable_subtitles:
+        title_suffix = f"{title_suffix}·硬字幕"
+        log_desc = f"{log_desc}, sub=True"
+    elif enable_subtitles is False:
+        log_desc = f"{log_desc}, sub=False"
+
     try:
-        out_name = recompose_with_layout(session_id, layout, studio_bg=studio_bg)
+        out_name = recompose_with_layout(session_id, layout, studio_bg=studio_bg,
+                                         enable_subtitles=enable_subtitles)
     except FileNotFoundError as e:
         return jsonify({'error': str(e), 'code': 'assets_unavailable'}), 404
     except Exception as e:
@@ -1271,12 +1305,15 @@ def api_recompose_available(session_id):
             m = json.load(f)
         dh_pages = [p['page_num'] for p in m.get('pages', []) if p.get('has_dh')]
         pl = m.get('pip_layout') or {}
+        has_notes = any(bool(p.get('notes_display')) for p in m.get('pages', []))
         return jsonify({
             'available': bool(dh_pages),
             'dh_pages': dh_pages,
             'current_style': pl.get('style', 'studio'),
             'current_ratio': pl.get('height_ratio'),
             'current_studio_bg': m.get('studio_bg', 'tech'),
+            'current_enable_subtitles': bool(m.get('enable_subtitles', False)),
+            'has_subtitle_notes': has_notes,
             'current_circle_position': pl.get('circle_position', 'bottom_right'),
             'current_circle_bg': pl.get('circle_bg', 'soft_blue'),
             'current_circle_ratio': pl.get('circle_ratio', 0.24),

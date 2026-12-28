@@ -144,6 +144,95 @@
                         </div>
                     </label>
                 </div>
+
+                <!-- 🆕 语速与语气风格调节 -->
+                <div class="mt-4 p-4 rounded-xl bg-gray-50 border border-gray-200 space-y-4">
+                    <!-- 语速 -->
+                    <div>
+                        <div class="flex items-center justify-between mb-2">
+                            <label class="text-sm font-semibold text-gray-700">语速调节</label>
+                            <span id="tts-speed-badge" class="text-xs font-bold text-blue-600 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">1.00x（标准）</span>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2 mb-2.5">
+                            {% set speed_opts = [
+                                ('0.85', '0.85x 偏慢'),
+                                ('0.95', '0.95x 舒缓'),
+                                ('1.0',  '1.0x 标准'),
+                                ('1.1',  '1.1x 轻快'),
+                                ('1.2',  '1.2x 较快')
+                            ] %}
+                            {% for sval, slabel in speed_opts %}
+                            <button type="button" data-speed="{{ sval }}"
+                                    class="tts-speed-btn px-2.5 py-1 rounded-lg border text-xs font-semibold transition {% if sval == '1.0' %}border-blue-500 bg-blue-50 text-blue-700{% else %}border-gray-200 bg-white text-gray-600 hover:border-blue-300{% endif %}">
+                                {{ slabel }}
+                            </button>
+                            {% endfor %}
+                        </div>
+                        <div class="flex items-center gap-3">
+                            <span class="text-[11px] text-gray-400">0.75x</span>
+                            <input type="range" id="tts-speed-slider" name="tts_speed"
+                                   min="0.75" max="1.35" step="0.05" value="1.0"
+                                   class="flex-1 h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600">
+                            <span class="text-[11px] text-gray-400">1.35x</span>
+                        </div>
+                    </div>
+
+                    <!-- 语气风格 -->
+                    {% if tts_style_presets %}
+                    <div class="pt-3 border-t border-gray-200">
+                        <div class="flex items-center justify-between mb-2">
+                            <label class="text-sm font-semibold text-gray-700">语气风格</label>
+                            <span class="text-[11px] text-gray-400">支持本地 CosyVoice3 与云端百炼音色</span>
+                        </div>
+                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            {% for skey, sinfo in tts_style_presets.items() %}
+                            <label class="cursor-pointer">
+                                <input type="radio" name="tts_style" value="{{ skey }}"
+                                       class="peer sr-only" {% if skey == 'default' %}checked{% endif %}>
+                                <div class="px-3 py-2 rounded-lg border-2 border-gray-200 bg-white hover:border-blue-300
+                                            peer-checked:border-blue-500 peer-checked:bg-blue-50 transition-all h-full">
+                                    <div class="text-xs font-bold text-gray-800">{{ sinfo.label }}</div>
+                                    <div class="text-[10px] text-gray-400 mt-0.5 leading-tight">{{ sinfo.desc }}</div>
+                                </div>
+                            </label>
+                            {% endfor %}
+                        </div>
+                        <input type="text" name="tts_style_custom" maxlength="80"
+                               class="mt-2.5 w-full px-3 py-2 text-xs rounded-lg border border-gray-200 bg-white focus:border-blue-400 focus:ring-1 focus:ring-blue-400 outline-none"
+                               placeholder="可选：自定义语气或方言指令（填写后优先于上方预设），例如：用温和从容的语气讲课 / 用四川话朗读">
+                    </div>
+                    {% endif %}
+                </div>
+
+                <script>
+                    (function () {
+                        const slider = document.getElementById('tts-speed-slider');
+                        const badge = document.getElementById('tts-speed-badge');
+                        const btns = document.querySelectorAll('.tts-speed-btn');
+                        const ACTIVE = 'tts-speed-btn px-2.5 py-1 rounded-lg border text-xs font-semibold transition border-blue-500 bg-blue-50 text-blue-700';
+                        const IDLE   = 'tts-speed-btn px-2.5 py-1 rounded-lg border text-xs font-semibold transition border-gray-200 bg-white text-gray-600 hover:border-blue-300';
+
+                        function labelFor(v) {
+                            if (v <= 0.88) return '偏慢';
+                            if (v <= 0.97) return '舒缓';
+                            if (v <= 1.03) return '标准';
+                            if (v <= 1.15) return '轻快';
+                            return '较快';
+                        }
+                        function syncSpeed(val) {
+                            const num = Number(val) || 1.0;
+                            if (slider) slider.value = num.toFixed(2);
+                            if (badge) badge.textContent = `${num.toFixed(2)}x（${labelFor(num)}）`;
+                            btns.forEach(b => {
+                                const match = Math.abs(Number(b.dataset.speed) - num) < 0.005;
+                                b.className = match ? ACTIVE : IDLE;
+                            });
+                        }
+                        btns.forEach(b => b.addEventListener('click', () => syncSpeed(b.dataset.speed)));
+                        slider?.addEventListener('input', () => syncSpeed(slider.value));
+                        syncSpeed(slider ? slider.value : 1.0);
+                    })();
+                </script>
             </div>
 
             <!-- 🆕 2.5 零样本克隆上传区域 (初始化隐藏) -->
@@ -162,6 +251,28 @@
                         <textarea name="prompt_text" rows="2" class="w-full p-3 border-2 border-red-100 rounded-xl focus:ring-red-500 focus:border-red-500 text-sm" placeholder="例如：大家好，今天我们来学习关于深度学习的课程..."></textarea>
                     </div>
                 </div>
+            </div>
+
+            <!-- 🆕 自动配硬字幕开关（所有视频模式通用，位于第 2 部分下方、第 3 部分上方） -->
+            <div class="mb-8">
+                <label class="flex items-center justify-between gap-4 p-4 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-300 cursor-pointer transition-all shadow-sm has-[:checked]:border-blue-500 has-[:checked]:bg-blue-50">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center text-lg shrink-0">
+                            📝
+                        </div>
+                        <div>
+                            <div class="text-sm font-bold text-gray-800">自动配硬字幕</div>
+                            <div class="text-xs text-gray-500 mt-0.5">开启后按每页 PPT 讲稿自动同步生成中文字幕，并直接烧录至画面底部</div>
+                        </div>
+                    </div>
+                    <div class="relative inline-flex items-center shrink-0">
+                        <input type="checkbox" name="enable_subtitles" value="1" class="sr-only peer">
+                        <div class="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:bg-blue-600
+                                    after:content-[''] after:absolute after:top-[2px] after:left-[2px]
+                                    after:bg-white after:border after:border-gray-300 after:rounded-full
+                                    after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
+                    </div>
+                </label>
             </div>
 
             <!-- 🆕 3. 视频模式选择 (新增功能) -->

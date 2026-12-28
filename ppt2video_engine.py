@@ -207,6 +207,25 @@ STUDIO_BG_PRESETS = {
     "party":      {"label": "党建思政", "desc": "思政课 / 党建专题 / 宣讲", "file": "bg_party.png"},
 }
 
+TTS_STYLE_PRESETS = {
+    "default":      {"label": "默认自然", "desc": "还原原声自然语调", "instruct": ""},
+    "gentle":       {"label": "温和亲切", "desc": "像老师面对面耐心讲解", "instruct": "请用温和亲切、清晰自然的老师讲课语气朗读"},
+    "passionate":   {"label": "热情生动", "desc": "有感染力，适合导入与宣讲", "instruct": "请用热情洋溢、生动富有感染力的语气朗读"},
+    "formal":       {"label": "庄重沉稳", "desc": "适合思政、学术报告与专业课", "instruct": "请用庄重沉稳、严谨大气的播音讲课语气朗读"},
+    "lively":       {"label": "轻松活泼", "desc": "明快亲和，适合通识与科普", "instruct": "请用轻松活泼、明快亲和的语气朗读"},
+    "storytelling": {"label": "娓娓道来", "desc": "舒缓有画面感，适合人文历史", "instruct": "请用舒缓沉静、娓娓道来富有画面感的语气朗读"},
+}
+
+
+def resolve_tts_instruct(tts_style="default", tts_style_custom=""):
+    """将语气风格预设或自定义指令解析为最终传给引擎的 instruct_text（空串表示默认自然）。"""
+    custom = (tts_style_custom or "").strip()
+    if custom:
+        return custom[:80]
+    key = (tts_style or "default").strip()
+    preset = TTS_STYLE_PRESETS.get(key)
+    return preset["instruct"] if preset else ""
+
 
 def resolve_studio_bg_path(studio_bg="tech"):
     """将预设 ID 解析为演播室背景图绝对路径，非法或缺失时回退到默认科技背景。"""
@@ -267,7 +286,8 @@ RECOMPOSE_DIR = os.path.join(BASE_DIR, 'static', 'outputs', 'recompose')
 
 
 def _save_recompose_manifest(session_id, output_video_path, slides_data,
-                             dh_results, dh_pages, video_mode, pip_layout, studio_bg="tech"):
+                             dh_results, dh_pages, video_mode, pip_layout,
+                             studio_bg="tech", enable_subtitles=False):
     """把重合成所需的素材与元信息留档到 static/outputs/recompose/<session_id>/。"""
     sess_dir = os.path.join(RECOMPOSE_DIR, session_id)
     img_dir = os.path.join(sess_dir, 'images')
@@ -290,6 +310,8 @@ def _save_recompose_manifest(session_id, output_video_path, slides_data,
             'page_num': idx + 1,
             'image': img_dst,
             'audio': aud_dst,
+            'notes_display': d.get('notes_display') or d.get('notes') or '',
+            'segment_timings': d.get('segment_timings'),
             # 数字人产物指向 heygen_work/，不随 temp_dir 清理而消失
             'avatar_video': dh.get('video_path'),
             'alpha_matte': dh.get('matte_path'),
@@ -301,6 +323,7 @@ def _save_recompose_manifest(session_id, output_video_path, slides_data,
         'output': os.path.basename(output_video_path),
         'video_mode': video_mode,
         'studio_bg': studio_bg if studio_bg in STUDIO_BG_PRESETS else 'tech',
+        'enable_subtitles': bool(enable_subtitles),
         'dh_pages': dh_pages,
         'pip_layout': pip_layout,
         'created_at': _time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -312,7 +335,41 @@ def _save_recompose_manifest(session_id, output_video_path, slides_data,
     return manifest
 
 
-def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=None):
+def _apply_hard_subtitles(video_path, audio_path, notes_display, work_dir, page_tag,
+                          layout_style="studio", circle_position="bottom_right",
+                          segment_timings=None):
+    """若该页有讲稿，生成 ASS 并原地烧录硬字幕（失败时静默保留原视频，不中断任务）。"""
+    if not notes_display or not os.path.isfile(video_path):
+        return video_path
+    try:
+        from subtitle_helper import build_slide_ass, burn_ass_subtitles, probe_video_size
+        vw, vh = probe_video_size(video_path)
+        dur = get_audio_duration(audio_path)
+        ass_path = os.path.join(work_dir, f"sub_{page_tag}.ass")
+        built = build_slide_ass(
+            text=notes_display,
+            total_duration=dur,
+            ass_path=ass_path,
+            video_w=vw,
+            video_h=vh,
+            segment_timings=segment_timings,
+            layout_style=layout_style,
+            circle_position=circle_position,
+        )
+        if not built:
+            return video_path
+        sub_out = video_path.replace(".mp4", "_sub.mp4")
+        if burn_ass_subtitles(video_path, built, sub_out):
+            os.replace(sub_out, video_path)
+        elif os.path.exists(sub_out):
+            os.remove(sub_out)
+    except Exception as e:
+        print(f"[WARN] 硬字幕烧录失败 ({page_tag})，已保留无字幕画面: {e}")
+    return video_path
+
+
+def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=None,
+                          enable_subtitles=None):
     """
     用留档素材重新合成成片（同步执行，不涉及任何云端调用、不产生费用）。
 
@@ -346,6 +403,8 @@ def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=No
     bg_key = (studio_bg or (pip_layout or {}).get('studio_bg') or manifest.get('studio_bg') or 'tech').strip()
     if bg_key not in STUDIO_BG_PRESETS:
         bg_key = 'tech'
+    use_subtitles = bool(manifest.get('enable_subtitles', False) if enable_subtitles is None else enable_subtitles)
+    c_pos = (pip_layout or {}).get('circle_position', 'bottom_right')
     seg_paths = []
 
     async def _render_all():
@@ -370,12 +429,20 @@ def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=No
                                   layout=pip_layout,
                                   base_video=base_vid)
                     os.remove(base_vid)
+                sub_style = 'circle' if is_circle else 'studio'
             else:
                 # 非数字人页：与数字人页底层分辨率保持一致，确保 concat -c copy 无缝拼接
                 mode = base_slide_mode if video_mode == "presenter" else video_mode
                 await render_slide_video(p['image'], p['audio'], seg,
                                          video_mode=mode, studio_bg=bg_key)
+                sub_style = 'studio' if mode == 'studio' else 'default'
             if os.path.exists(seg):
+                if use_subtitles and p.get('notes_display'):
+                    _apply_hard_subtitles(
+                        seg, p['audio'], p['notes_display'], work, f"rc_p{p['page_num']}",
+                        layout_style=sub_style, circle_position=c_pos,
+                        segment_timings=p.get('segment_timings'),
+                    )
                 seg_paths.append(seg)
 
     asyncio.run(_render_all())
@@ -387,7 +454,7 @@ def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=No
             pos_abbr = {
                 'bottom_right': 'br', 'bottom_left': 'bl',
                 'top_right': 'tr', 'top_left': 'tl',
-            }.get((pip_layout or {}).get('circle_position', 'bottom_right'), 'br')
+            }.get(c_pos, 'br')
             cbg_key = (pip_layout or {}).get('circle_bg', 'soft_blue')
             cr = int(round(float((pip_layout or {}).get('circle_ratio') or 0.24) * 100))
             tag = f"c_{pos_abbr}_{cbg_key}_{cr}"
@@ -395,6 +462,8 @@ def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=No
             ratio = (pip_layout or {}).get('height_ratio')
             r_tag = f"r{int(round(float(ratio) * 100))}" if ratio else "recomposed"
             tag = f"{r_tag}_{bg_key}" if bg_key != 'tech' else r_tag
+        if use_subtitles:
+            tag = f"{tag}_sub"
         output_path = os.path.join(
             os.path.dirname(os.path.join(BASE_DIR, 'static', 'outputs', 'x')),
             f"{session_id}_{tag}_output.mp4")
@@ -528,11 +597,17 @@ def ppt_to_images(pptx_path, output_dir):
             except: pass
         pythoncom.CoUninitialize()
 
-async def _generate_edge(text, output_file, voice_name):
+async def _generate_edge(text, output_file, voice_name, speed=1.0):
     await asyncio.sleep(random.uniform(0.5, 2.0))
+    try:
+        spd = max(0.5, min(2.0, float(speed or 1.0)))
+    except (TypeError, ValueError):
+        spd = 1.0
+    pct = int(round((spd - 1.0) * 100))
+    rate_str = f"{pct:+d}%"
     for attempt in range(5): 
         try:
-            communicate = edge_tts.Communicate(text, voice_name)
+            communicate = edge_tts.Communicate(text, voice_name, rate=rate_str)
             await communicate.save(output_file)
             return True
         except: await asyncio.sleep(2)
@@ -645,10 +720,52 @@ async def _unregister_speaker(speaker_id, api_urls=None):
     tasks = [_delete_single(api_url) for api_url in target_urls]
     await asyncio.gather(*tasks)
 
+import re
+
 _CN_DIGITS = str.maketrans("0123456789", "零一二三四五六七八九")
 _YEAR_DURATION_SUFFIX = (
     "前", "后", "来", "历史", "文化", "文明", "左右", "以上", "以下", "时间", "岁月", "历程"
 )
+
+
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9][A-Za-z0-9._%+-]{0,63})@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"
+)
+
+
+def _normalize_emails_for_tts(text: str) -> str:
+    """将讲稿中的电子邮箱规范化为自然中文口语读法，避免 TTS 将 QQ 号/数字按亿万读出或吞掉 @ 和点。
+
+    例：
+      '623765443@qq.com'      -> '六二三七六五四四三艾特QQ点com'
+      'teacher@163.com'       -> 'teacher艾特一六三点com'
+      'abc_01@pku.edu.cn'     -> 'abc下划线零一艾特pku点edu点cn'
+    """
+    if not text or "@" not in text:
+        return text
+
+    def _norm_part(part: str, is_domain: bool = False) -> str:
+        # 域名中常见纯字母缩写转大写（如 qq -> QQ），利于 TTS 按字母朗读
+        if is_domain:
+            labels = part.split(".")
+            out_labels = []
+            for lb in labels:
+                if lb.lower() == "qq":
+                    out_labels.append("QQ")
+                else:
+                    # 域名中的数字（如 163 / 126 / 139）逐位读出
+                    out_labels.append(re.sub(r"\d+", lambda m: m.group(0).translate(_CN_DIGITS), lb))
+            return "点".join(out_labels)
+        # 用户名部分：数字逐位读出，常见符号转中文
+        s = re.sub(r"\d+", lambda m: m.group(0).translate(_CN_DIGITS), part)
+        s = s.replace(".", "点").replace("_", "下划线").replace("-", "横杠")
+        return s
+
+    def _repl(m):
+        local_part, domain_part = m.group(1), m.group(2)
+        return f"{_norm_part(local_part, False)}艾特{_norm_part(domain_part, True)}"
+
+    return _EMAIL_RE.sub(_repl, text)
 
 
 def _normalize_years_for_tts(text: str) -> str:
@@ -690,6 +807,15 @@ def _normalize_years_for_tts(text: str) -> str:
         return f"{_to_cn(y)}年"
 
     text = re.sub(r"(?<!\d)([12]\d{3})\s*年", _repl_single, text)
+    return text
+
+
+def _normalize_text_for_tts(text: str) -> str:
+    """TTS 朗读前统一文本规范化（邮箱 + 4 位年份）。展示用硬字幕仍保留原文。"""
+    if not text:
+        return text
+    text = _normalize_emails_for_tts(text)
+    text = _normalize_years_for_tts(text)
     return text
 
 
@@ -963,22 +1089,46 @@ async def _generate_cosyvoice(text, output_file, voice_name, prompt_wav=None, pr
 
 
 async def _try_single_instance(text, output_file, voice_name, prompt_wav, prompt_text,
-                                registered_spk_id, base_url, page_info, timeout=60):
+                                registered_spk_id, base_url, page_info, timeout=60,
+                                speed=1.0, instruct_text=""):
     """
     尝试单个实例生成音频（不进行故障转移）
     - base_url: 单个实例的URL
     - timeout: 超时时间（秒）
-    - 返回: True成功, False失败
-    - 抛出异常以便调用者处理故障转移
+    - speed: 语速倍率 (0.5~2.0)
+    - instruct_text: 非空时走 /api/tts/instruct（CosyVoice3 instruct2 模式，自动复用归档参考音频）
     """
+    try:
+        spd = max(0.5, min(2.0, float(speed or 1.0)))
+    except (TypeError, ValueError):
+        spd = 1.0
+    instruct = (instruct_text or "").strip()
+
+    # 若指定了语气风格，优先找到可用参考音频（临时上传 或 已注册音色的本地归档 WAV）
+    instruct_wav = None
+    if instruct:
+        if prompt_wav and os.path.isfile(prompt_wav):
+            instruct_wav = prompt_wav
+        elif registered_spk_id:
+            cand = os.path.join(BASE_DIR, "static", "uploads", f"voice_{registered_spk_id}_std.wav")
+            if os.path.isfile(cand):
+                instruct_wav = cand
+
     url = f"{base_url}/api/tts/sft"
     data = aiohttp.FormData()
     data.add_field("tts_text", text)
-    data.add_field("speed", "1.0")
+    data.add_field("speed", f"{spd:.2f}")
 
     file_obj = None
     try:
-        if registered_spk_id:
+        if instruct and instruct_wav:
+            url = f"{base_url}/api/tts/instruct"
+            data.add_field("instruct_text", instruct)
+            file_obj = open(instruct_wav, "rb")
+            data.add_field("prompt_wav", file_obj,
+                           filename=os.path.basename(instruct_wav),
+                           content_type="audio/wav")
+        elif registered_spk_id:
             url = f"{base_url}/api/tts/zero_shot"
             data.add_field("speaker_id", registered_spk_id)
         elif voice_name == "zero_shot" and prompt_wav:
@@ -1052,7 +1202,7 @@ _dashscope_global_semaphore = threading.Semaphore(2)
 # 全局线程安全迁移锁，限制多用户或多任务并发时对同一个本地音色进行重复的云端上传克隆
 _migration_lock = threading.Lock()
 
-async def _generate_dashscope(text, output_file, voice_id):
+async def _generate_dashscope(text, output_file, voice_id, speed=1.0, instruct_text=""):
     """
     调用阿里云百炼 (DashScope) API 进行语音合成（运行在线程池中防阻塞，带自动指数退避重试功能）
     """
@@ -1095,10 +1245,19 @@ async def _generate_dashscope(text, output_file, voice_id):
         base_delay = 1.0  # 初始延迟时间 (秒)
         
         # 使用全局线程安全信号量进行并发排队限制，保障多用户并发时的系统稳定性
+        try:
+            spd = max(0.5, min(2.0, float(speed or 1.0)))
+        except (TypeError, ValueError):
+            spd = 1.0
+        instruct = (instruct_text or "").strip()
+
         with _dashscope_global_semaphore:
             for attempt in range(1, max_attempts + 1):
                 try:
-                    synthesizer = SpeechSynthesizer(model=model_name, voice=target_voice)
+                    synth_kwargs = {"model": model_name, "voice": target_voice, "speech_rate": spd}
+                    if instruct:
+                        synth_kwargs["instruction"] = instruct
+                    synthesizer = SpeechSynthesizer(**synth_kwargs)
                     audio_data = synthesizer.call(text)
                     
                     if not audio_data:
@@ -1250,8 +1409,14 @@ async def render_slide_video(img_path, audio_path, output_video_path, video_mode
 async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name, video_mode, session_id,
                               dh_pages=None, digital_human_photo=None, pose_assignments=None,
                               dh_provider='echomimic', pip_layout=None, dh_engine=None, dh_expressiveness=None,
-                              studio_bg="tech"):
+                              studio_bg="tech", enable_subtitles=False,
+                              tts_speed=1.0, tts_style="default", tts_style_custom=""):
     total_slides = 0
+    try:
+        tts_speed = max(0.5, min(2.0, float(tts_speed or 1.0)))
+    except (TypeError, ValueError):
+        tts_speed = 1.0
+    tts_instruct = resolve_tts_instruct(tts_style, tts_style_custom)
 
     # 动态选择语音引擎与实例设置
     if TTS_PROVIDER == "dashscope":
@@ -1410,11 +1575,12 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
 
     for i, slide in enumerate(prs.slides):
         idx = i + 1
-        notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide and slide.notes_slide.notes_text_frame else ""
-        notes = _normalize_years_for_tts(notes.replace('\n', '，').strip())
+        raw_notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide and slide.notes_slide.notes_text_frame else ""
+        notes_display = raw_notes.replace('\n', '，').strip()
+        notes = _normalize_text_for_tts(notes_display)
         img, aud, vid = os.path.join(img_dir, f"{idx}.png"), os.path.join(temp_dir, f"audio_{idx}.wav"), os.path.join(vid_dir, f"seg_{idx}.mp4")
         if not os.path.exists(img): continue
-        slides_data.append({"img": img, "aud": aud, "vid": vid, "notes": notes})
+        slides_data.append({"img": img, "aud": aud, "vid": vid, "notes": notes, "notes_display": notes_display})
         if not notes:
             await create_silent_audio(3, aud)
 
@@ -1445,24 +1611,32 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                     
                     if text_len <= 800:
                         # 800字以内，直接整页一次性提交，音色极致流畅且省并发
-                        print(f"[SEND] [DashScope] 第{page_num}页 -> 百炼云端合成 ({DASHSCOPE_MODEL}) | {text_len}字")
-                        result = await _generate_dashscope(d["notes"], d["aud"], voice_id)
+                        print(f"[SEND] [DashScope] 第{page_num}页 -> 百炼云端合成 ({DASHSCOPE_MODEL}, speed={tts_speed:.2f}) | {text_len}字")
+                        result = await _generate_dashscope(d["notes"], d["aud"], voice_id,
+                                                           speed=tts_speed, instruct_text=tts_instruct)
                     else:
                         # 超过800字，为防止阿里云百炼单次1000字限值报错，进行智能分段合成后合并
                         print(f"[SPLIT] [DashScope] 第{page_num}页文本过长 ({text_len}字) -> 进行智能分段...")
-                        segments = _split_long_text(d["notes"], max_length=500)
+                        disp_segments = _split_long_text(d.get("notes_display") or d["notes"], max_length=500)
                         temp_dir = os.path.dirname(d["aud"])
                         seg_files = []
                         seg_results = []
                         
-                        for s_idx, seg_text in enumerate(segments):
+                        for s_idx, disp_seg in enumerate(disp_segments):
+                            seg_text = _normalize_text_for_tts(disp_seg)
                             seg_file = os.path.join(temp_dir, f"seg_p{page_num}_s{s_idx}.wav")
                             seg_files.append(seg_file)
-                            print(f"[SEND] [DashScope] 第{page_num}页-分段{s_idx+1}/{len(segments)} ({len(seg_text)}字)")
-                            seg_res = await _generate_dashscope(seg_text, seg_file, voice_id)
+                            print(f"[SEND] [DashScope] 第{page_num}页-分段{s_idx+1}/{len(disp_segments)} ({len(seg_text)}字)")
+                            seg_res = await _generate_dashscope(seg_text, seg_file, voice_id,
+                                                                speed=tts_speed, instruct_text=tts_instruct)
                             seg_results.append(seg_res)
                         
                         if all(seg_results):
+                            # 记录分段精确时长供硬字幕时间轴对齐
+                            d["segment_timings"] = [
+                                (disp_seg, get_audio_duration(sf))
+                                for disp_seg, sf in zip(disp_segments, seg_files)
+                            ]
                             # 使用 ffmpeg 合并
                             list_file = os.path.join(temp_dir, f"merge_dashscope_p{page_num}.txt")
                             with open(list_file, "w", encoding="utf-8") as lf:
@@ -1519,15 +1693,17 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
             update_progress(session_id, "tts", 0, total_slides,
                             f"正在合成语音，共 {tts_need} 页...")
 
-            # 🆕 第一步：预分段，收集所有分段任务
+            # 🆕 第一步：预分段，收集所有分段任务（基于原展示文本分段，保留原字幕文本 + 对应 TTS 规范化文本）
             MAX_SEGMENT_LENGTH = 200  # 每段最大字符数
-            all_segments = []  # (page_idx, page_num, segment_idx, segment_text)
+            all_segments = []  # (page_idx, page_num, segment_idx, tts_text, d)
+            page_display_segments = {}
             for idx, d in tts_items:
-                text = d["notes"]
-                segments = _split_long_text(text, MAX_SEGMENT_LENGTH)
+                disp_text = d.get("notes_display") or d["notes"]
+                disp_segments = _split_long_text(disp_text, MAX_SEGMENT_LENGTH)
+                page_display_segments[idx] = disp_segments
                 page_num = idx + 1
-                for seg_idx, seg_text in enumerate(segments):
-                    all_segments.append((idx, page_num, seg_idx, seg_text, d))
+                for seg_idx, disp_seg in enumerate(disp_segments):
+                    all_segments.append((idx, page_num, seg_idx, _normalize_text_for_tts(disp_seg), d))
 
             total_segments = len(all_segments)
             print(f"[TTS] 预分段完成: {tts_need}页 → {total_segments}段")
@@ -1568,8 +1744,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                     # 🔧 Neural 音色（Edge TTS）直接走 Edge TTS，不走 CosyVoice
                     is_neural = isinstance(real_voice_name, str) and "Neural" in real_voice_name
                     if is_neural:
-                        print(f"[SEND] {seg_page_info} -> Edge TTS ({real_voice_name})")
-                        result = await _generate_edge(seg_text, seg_file, real_voice_name)
+                        print(f"[SEND] {seg_page_info} -> Edge TTS ({real_voice_name}, speed={tts_speed:.2f})")
+                        result = await _generate_edge(seg_text, seg_file, real_voice_name, speed=tts_speed)
                         if result:
                             return page_idx, page_num, seg_idx, seg_file, True
                         print(f"[FAIL] {seg_page_info} Edge TTS 失败")
@@ -1579,11 +1755,13 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                     for attempt_idx, api_url in enumerate(rotated_urls):
                         try:
                             if attempt_idx == 0:
-                                print(f"[SEND] {seg_page_info} -> {api_url}")
+                                mode_tag = f"instruct" if tts_instruct else "zero_shot"
+                                print(f"[SEND] {seg_page_info} -> {api_url} ({mode_tag}, speed={tts_speed:.2f})")
                             
                             result = await _try_single_instance(
                                 seg_text, seg_file, real_voice_name, prompt_wav, prompt_text,
-                                registered_spk_id, api_url, seg_page_info, timeout=300
+                                registered_spk_id, api_url, seg_page_info, timeout=300,
+                                speed=tts_speed, instruct_text=tts_instruct
                             )
                             # 成功
                             if attempt_idx > 0:
@@ -1641,7 +1819,13 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                         update_progress(session_id, "tts", tts_done, total_slides,
                                         f"已完成 {tts_done}/{tts_need} 页语音合成")
                 else:
-                    # 多个分段，使用ffmpeg合并
+                    # 多个分段，先记录每段精确音频时长（用于硬字幕精准锚定），再合并
+                    disp_segs = page_display_segments.get(page_idx) or []
+                    if len(disp_segs) == len(segments_list):
+                        slides_data[page_idx]["segment_timings"] = [
+                            (disp_segs[s_idx], get_audio_duration(s_file))
+                            for s_idx, s_file in segments_list
+                        ]
                     target_file = slides_data[page_idx]["aud"]
                     temp_dir = os.path.dirname(target_file)
                     list_file = os.path.join(temp_dir, f"merge_p{page_idx}.txt")
@@ -1799,9 +1983,12 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
             if not os.path.exists(d['aud']): return None
 
             # presenter模式：按页独立决定渲染方式
-            dh_base_mode = "default" if (pip_layout or {}).get("style") == "circle" else "studio"
+            is_circle_layout = (pip_layout or {}).get("style") == "circle"
+            dh_base_mode = "default" if is_circle_layout else "studio"
+            sub_layout_style = "default"
             if video_mode == "presenter" and idx in dh_results:
                 # 选中页面：圆形头像模式用全屏 PPT 作底图；演播室半身模式用 studio 作底图
+                sub_layout_style = "circle" if is_circle_layout else "studio"
                 try:
                     from digital_human import composite_pip
                     base_vid = d['vid'].replace('.mp4', '_base.mp4')
@@ -1828,16 +2015,29 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                                                       video_mode=dh_base_mode, studio_bg=studio_bg)
             elif video_mode == "presenter" and dh_pages and (idx + 1) in dh_pages:
                 # 选中了数字人但生成失败的页面：保持对应底图画风（无数字人）
+                sub_layout_style = "studio" if dh_base_mode == "studio" else "default"
                 print(f"[WARN] 第{idx+1}页数字人缺失，按 {dh_base_mode} 模式渲染（无数字人）")
                 result = await render_slide_video(d['img'], d['aud'], d['vid'],
                                                   video_mode=dh_base_mode, studio_bg=studio_bg)
             elif video_mode == "presenter":
                 # 未选中页面：全屏模式
+                sub_layout_style = "default"
                 result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="default")
             else:
                 # 其他模式：原有逻辑
+                sub_layout_style = "studio" if video_mode == "studio" else "default"
                 result = await render_slide_video(d['img'], d['aud'], d['vid'],
                                                   video_mode=video_mode, studio_bg=studio_bg)
+
+            # 硬字幕烧录（用户勾选时，在单页成片/数字人合成后叠在最上层）
+            if result and enable_subtitles and d.get('notes_display'):
+                await asyncio.to_thread(
+                    _apply_hard_subtitles,
+                    result, d['aud'], d['notes_display'], temp_dir, f"p{idx+1}",
+                    sub_layout_style,
+                    (pip_layout or {}).get("circle_position", "bottom_right"),
+                    d.get('segment_timings'),
+                )
 
             render_done += 1
             update_progress(session_id, "render", render_done, total_slides,
@@ -1869,7 +2069,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     if dh_results:
         try:
             _save_recompose_manifest(session_id, output_video_path, slides_data,
-                                     dh_results, dh_pages, video_mode, pip_layout, studio_bg=studio_bg)
+                                     dh_results, dh_pages, video_mode, pip_layout,
+                                     studio_bg=studio_bg, enable_subtitles=enable_subtitles)
         except Exception as e:
             print(f"[WARN] 重合成素材保存失败（不影响本次成片）: {e}")
 

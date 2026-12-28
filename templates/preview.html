@@ -40,7 +40,7 @@
             </div>
 
             <!-- 版式切换 Tab -->
-            <div class="grid grid-cols-2 gap-2.5 mb-4">
+            <div class="grid grid-cols-2 gap-2.5 mb-3">
                 <button type="button" data-style="studio"
                         class="recomp-style-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 text-blue-700 text-xs font-bold transition text-center">
                     🖥️ 演播室半身模式
@@ -49,6 +49,18 @@
                         class="recomp-style-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white text-gray-700 hover:border-blue-400 text-xs font-bold transition text-center">
                     ⭕ 圆形头像模式
                 </button>
+            </div>
+
+            <!-- 🆕 零费用重合成硬字幕开关（仅当任务留档了讲稿时显示） -->
+            <div id="recomp-sub-wrap" class="hidden mb-4">
+                <label class="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-50 cursor-pointer hover:border-blue-300 transition">
+                    <div class="flex items-center gap-2">
+                        <span class="text-sm">📝</span>
+                        <span class="text-xs font-semibold text-gray-700">自动配硬字幕</span>
+                        <span class="text-[11px] text-gray-400">（按原讲稿烧录底部中文字幕，零费用）</span>
+                    </div>
+                    <input type="checkbox" id="recomp-enable-subtitles" class="w-4 h-4 accent-blue-600 rounded cursor-pointer">
+                </label>
             </div>
 
             <!-- 演播室半身模式：学科背景 + 3 档高度比例 + 一键重合成 -->
@@ -155,6 +167,8 @@
         const circleBox = document.getElementById('recomp-circle-box');
         const studioSubmit = document.getElementById('recomp-studio-submit');
         const circleSubmit = document.getElementById('recomp-circle-submit');
+        const subWrap = document.getElementById('recomp-sub-wrap');
+        const subCheck = document.getElementById('recomp-enable-subtitles');
 
         const _rcState = {
             style: 'studio',
@@ -242,6 +256,10 @@
                         _rcState.ratio = nearest;
                         _syncGroup('.ratio-btn', 'ratio', _rcState.ratio, RAT_ACTIVE, RAT_IDLE);
                     }
+                    if (d.has_subtitle_notes && subWrap && subCheck) {
+                        subWrap.classList.remove('hidden');
+                        subCheck.checked = Boolean(d.current_enable_subtitles);
+                    }
                     if (d.current_circle_position) {
                         _rcState.pos = d.current_circle_position;
                         _syncGroup('.rc-pos-btn', 'pos', _rcState.pos, POS_ACTIVE, POS_IDLE);
@@ -285,6 +303,9 @@
             fd.append('layout_style', 'studio');
             fd.append('height_ratio', _rcState.ratio);
             fd.append('studio_bg', _rcState.studioBg);
+            if (subWrap && !subWrap.classList.contains('hidden') && subCheck) {
+                fd.append('enable_subtitles', subCheck.checked ? '1' : '0');
+            }
             _doRecompose(fd);
         });
 
@@ -295,6 +316,9 @@
             fd.append('circle_position', _rcState.pos);
             fd.append('circle_ratio', _rcState.cratio);
             fd.append('circle_bg', _rcState.cbg);
+            if (subWrap && !subWrap.classList.contains('hidden') && subCheck) {
+                fd.append('enable_subtitles', subCheck.checked ? '1' : '0');
+            }
             _doRecompose(fd);
         });
     </script>
