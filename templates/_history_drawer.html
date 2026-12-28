@@ -12,7 +12,7 @@
      class="fixed inset-0 bg-black/40 z-40 opacity-0 pointer-events-none"></div>
 
 <aside id="history-drawer" aria-label="我的视频资产"
-       class="fixed top-0 right-0 bottom-0 w-full sm:w-[460px] max-w-[95vw] bg-white border-l border-gray-200 shadow-2xl z-50 flex flex-col translate-x-full">
+       class="fixed top-0 right-0 bottom-0 w-full sm:w-[520px] max-w-[95vw] bg-white border-l border-gray-200 shadow-2xl z-50 flex flex-col translate-x-full">
     <!-- 抽屉头部 -->
     <div class="px-5 py-4 border-b border-gray-200 flex items-center justify-between bg-white">
         <div class="flex items-center gap-2">
@@ -325,52 +325,142 @@
                 : `<span class="text-xl opacity-70">${item.status === 'completed' ? '🎬' : item.status === 'processing' ? '⏳' : '⚠️'}</span>`;
 
             let actionsHtml = '';
+            const gp = (item.gen_params && typeof item.gen_params === 'object') ? item.gen_params : {};
+            const hasParams = Object.keys(gp).length > 0;
+            const detailBtnHtml = hasParams
+                ? `<button type="button" onclick="toggleHistoryParams(${idx})" id="hp-btn-${idx}"
+                           class="ml-auto px-2 py-1 rounded-lg border border-gray-200 bg-gray-50 hover:border-blue-300 text-[11px] font-medium text-gray-600 transition-colors whitespace-nowrap shrink-0">
+                       参数详情 ▾
+                   </button>`
+                : '';
+
             if (item.status === 'completed' && item.file_exists) {
                 actionsHtml = `
-                    <div class="flex items-center gap-1.5 mt-2">
+                    <div class="flex items-center gap-1.5 mt-2 flex-nowrap">
                         <button type="button" onclick="playHistoryVideo(${idx})"
-                                class="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 transition-colors">
+                                class="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0">
                             ▶ 播放
                         </button>
                         <a href="${_escHtml(item.download_url)}"
-                           class="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-gray-700 text-xs hover:bg-gray-50 transition-colors">
+                           class="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-gray-700 text-xs hover:bg-gray-50 transition-colors whitespace-nowrap shrink-0">
                             ⬇ 下载
                         </a>
                         <a href="${_escHtml(item.preview_url)}" target="_blank"
-                           class="px-2 py-1 rounded-lg text-xs text-gray-400 hover:text-blue-600 transition-colors">
+                           class="px-1.5 py-1 rounded-lg text-xs text-gray-400 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0">
                             详情 ↗
                         </a>
+                        ${detailBtnHtml}
                     </div>`;
             } else if (item.status === 'processing') {
-                actionsHtml = '<div class="mt-2 text-[11px] text-gray-400">后台正在渲染，完成后自动可播放与下载</div>';
+                actionsHtml = `<div class="flex items-center justify-between gap-2 mt-2"><span class="text-[11px] text-gray-400">后台正在渲染，完成后自动可播放与下载</span>${detailBtnHtml}</div>`;
             } else if (item.status === 'failed') {
                 actionsHtml = `<div class="mt-1.5 text-[11px] text-red-500 truncate" title="${_escHtml(item.error_msg)}">${_escHtml(item.error_msg || '生成异常')}</div>`;
             } else {
-                actionsHtml = '<div class="mt-2 text-[11px] text-amber-600">本地视频文件不存在</div>';
+                actionsHtml = `<div class="flex items-center justify-between gap-2 mt-2"><span class="text-[11px] text-amber-600">本地视频文件不存在</span>${detailBtnHtml}</div>`;
+            }
+
+            // 紧凑摘要胶囊（仅展示核心差异标签）
+            const pills = [];
+            if (hasParams) {
+                if (gp.tts_provider === 'dashscope') pills.push({ t: '☁️ 云端百炼', c: 'bg-amber-50 text-amber-700 border-amber-200' });
+                else if (gp.tts_provider === 'cosyvoice') pills.push({ t: '🖥️ 本地', c: 'bg-emerald-50 text-emerald-700 border-emerald-200' });
+                if (gp.dh_engine) pills.push({ t: `🤖 ${gp.dh_engine}`, c: 'bg-cyan-50 text-cyan-700 border-cyan-200' });
+                if (gp.dh_layout_style === 'circle') {
+                    pills.push({ t: `⭕ 圆形·${gp.dh_circle_position || '右下角'}`, c: 'bg-purple-50 text-purple-700 border-purple-200' });
+                } else if (gp.studio_bg) {
+                    const bgLbl = gp.dh_height_ratio ? `${gp.studio_bg}·${gp.dh_height_ratio}` : gp.studio_bg;
+                    pills.push({ t: `🎨 ${bgLbl}`, c: 'bg-purple-50 text-purple-700 border-purple-200' });
+                }
+                if (gp.enable_subtitles) pills.push({ t: '📝 硬字幕', c: 'bg-blue-50 text-blue-700 border-blue-200' });
+                if (gp.tts_speed && Math.abs(Number(gp.tts_speed) - 1.0) > 0.005) {
+                    pills.push({ t: `⚡ ${Number(gp.tts_speed).toFixed(2)}x`, c: 'bg-gray-50 text-gray-600 border-gray-200' });
+                }
+                if (gp.slide_pause !== undefined && gp.slide_pause !== null) {
+                    pills.push({ t: `⏸ ${Number(gp.slide_pause)}s`, c: 'bg-gray-50 text-gray-600 border-gray-200' });
+                }
+            }
+            const pillsHtml = pills.length
+                ? `<div class="mt-2 flex items-center gap-1 flex-wrap">${pills.map(p =>
+                    `<span class="inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${p.c}">${_escHtml(p.t)}</span>`
+                  ).join('')}</div>`
+                : '';
+
+            // 完整参数明细（默认收起，点击「参数详情 ▾」展开）
+            let detailPanelHtml = '';
+            if (hasParams) {
+                const provMap = { cosyvoice: '本地 CosyVoice（免费）', dashscope: '云端百炼（付费）', edge: '系统默认 Edge' };
+                const voiceLines = [];
+                if (gp.voice_name) voiceLines.push(`音色：${gp.voice_name}`);
+                if (gp.tts_provider) voiceLines.push(`引擎：${provMap[gp.tts_provider] || gp.tts_provider}`);
+                if (gp.tts_speed) voiceLines.push(`语速：${Number(gp.tts_speed).toFixed(2)}x`);
+                if (gp.tts_style) voiceLines.push(`语气：${gp.tts_style}`);
+                if (gp.slide_pause !== undefined && gp.slide_pause !== null) voiceLines.push(`换页停顿：${Number(gp.slide_pause)}s`);
+
+                const visualLines = [`视频模式：${m.label}`];
+                if (gp.studio_bg) visualLines.push(`演播室背景：${gp.studio_bg}`);
+                visualLines.push(`硬字幕：${gp.enable_subtitles ? '已开启' : '未开启'}`);
+
+                const dhLines = [];
+                if (gp.dh_name) dhLines.push(`形象：${gp.dh_name}`);
+                if (gp.dh_engine) dhLines.push(`模型：${gp.dh_engine}`);
+                if (gp.dh_layout_style === 'circle') {
+                    dhLines.push(`版式：圆形头像（${gp.dh_circle_position || ''} · ${gp.dh_circle_ratio || '中'} · ${gp.dh_circle_bg || ''}）`);
+                } else if (gp.dh_layout_style === 'studio') {
+                    dhLines.push(`版式：演播室半身（比例 ${gp.dh_height_ratio || '2/3'}）`);
+                }
+                if (gp.dh_pose) dhLines.push(`姿态：${gp.dh_pose}`);
+                if (Array.isArray(gp.dh_pages) && gp.dh_pages.length) dhLines.push(`出场页：第 ${gp.dh_pages.join('、')} 页`);
+
+                const secHtml = (title, lines) => lines.length ? `
+                    <div>
+                        <div class="text-[10px] font-semibold text-gray-400 mb-0.5">${title}</div>
+                        <div class="pl-2 border-l-2 border-gray-200 space-y-0.5 text-[11px] text-gray-700">
+                            ${lines.map(l => `<div>${_escHtml(l)}</div>`).join('')}
+                        </div>
+                    </div>` : '';
+
+                detailPanelHtml = `
+                    <div id="hp-detail-${idx}" class="hidden mt-2.5 pt-2.5 border-t border-gray-100 space-y-2">
+                        ${secHtml('语音与节奏', voiceLines)}
+                        ${secHtml('画面与字幕', visualLines)}
+                        ${secHtml('数字人配置', dhLines)}
+                    </div>`;
             }
 
             return `
-                <div class="p-3 rounded-xl border border-gray-200 bg-white hover:border-blue-300 transition-all shadow-sm flex gap-3">
-                    <div class="relative w-28 h-[68px] shrink-0 rounded-lg bg-gradient-to-br from-slate-100 to-blue-50 border border-gray-200 flex items-center justify-center overflow-hidden">
-                        ${thumbHtml}
-                        <span class="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[10px] leading-none text-white ${m.badge}">${m.label}</span>
-                        ${dur ? `<span class="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/70 text-[10px] leading-none text-white tabular-nums">${dur}</span>` : ''}
-                    </div>
-                    <div class="flex-1 min-w-0">
-                        <div class="flex items-center justify-between gap-1.5">
-                            <div class="flex items-center min-w-0">
-                                <span class="text-xs font-bold text-gray-800 truncate" title="${_escHtml(item.title)}">${_escHtml(item.title)}</span>
-                                ${versionBadge}
+                <div class="p-3 rounded-xl border border-gray-200 bg-white hover:border-blue-300 transition-all shadow-sm">
+                    <div class="flex gap-3">
+                        <div class="relative w-28 h-[68px] shrink-0 rounded-lg bg-gradient-to-br from-slate-100 to-blue-50 border border-gray-200 flex items-center justify-center overflow-hidden">
+                            ${thumbHtml}
+                            <span class="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[10px] leading-none text-white ${m.badge}">${m.label}</span>
+                            ${dur ? `<span class="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/70 text-[10px] leading-none text-white tabular-nums">${dur}</span>` : ''}
+                        </div>
+                        <div class="flex-1 min-w-0">
+                            <div class="flex items-center justify-between gap-1.5">
+                                <div class="flex items-center min-w-0">
+                                    <span class="text-xs font-bold text-gray-800 truncate" title="${_escHtml(item.title)}">${_escHtml(item.title)}</span>
+                                    ${versionBadge}
+                                </div>
+                                ${statusHtml}
                             </div>
-                            ${statusHtml}
+                            <div class="text-[11px] text-gray-400 mt-1 truncate">
+                                ${_escHtml(item.voice_name || '系统默认')} · ${sizeText} · ${timeText}
+                            </div>
+                            ${actionsHtml}
                         </div>
-                        <div class="text-[11px] text-gray-400 mt-1 truncate">
-                            ${_escHtml(item.voice_name || '系统默认')} · ${sizeText} · ${timeText}
-                        </div>
-                        ${actionsHtml}
                     </div>
+                    ${pillsHtml}
+                    ${detailPanelHtml}
                 </div>`;
         }).join('');
+    }
+
+    function toggleHistoryParams(idx) {
+        const panel = document.getElementById(`hp-detail-${idx}`);
+        const btn = document.getElementById(`hp-btn-${idx}`);
+        if (!panel) return;
+        const hidden = panel.classList.toggle('hidden');
+        if (btn) btn.textContent = hidden ? '参数详情 ▾' : '参数详情 ▴';
     }
 
     // 搜索输入防抖

@@ -287,7 +287,7 @@ RECOMPOSE_DIR = os.path.join(BASE_DIR, 'static', 'outputs', 'recompose')
 
 def _save_recompose_manifest(session_id, output_video_path, slides_data,
                              dh_results, dh_pages, video_mode, pip_layout,
-                             studio_bg="tech", enable_subtitles=False):
+                             studio_bg="tech", enable_subtitles=False, slide_pause=0.8):
     """把重合成所需的素材与元信息留档到 static/outputs/recompose/<session_id>/。"""
     sess_dir = os.path.join(RECOMPOSE_DIR, session_id)
     img_dir = os.path.join(sess_dir, 'images')
@@ -324,6 +324,7 @@ def _save_recompose_manifest(session_id, output_video_path, slides_data,
         'video_mode': video_mode,
         'studio_bg': studio_bg if studio_bg in STUDIO_BG_PRESETS else 'tech',
         'enable_subtitles': bool(enable_subtitles),
+        'slide_pause': round(max(0.0, min(3.0, float(slide_pause or 0.0))), 2),
         'dh_pages': dh_pages,
         'pip_layout': pip_layout,
         'created_at': _time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -368,8 +369,8 @@ def _apply_hard_subtitles(video_path, audio_path, notes_display, work_dir, page_
     return video_path
 
 
-def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=None,
-                          enable_subtitles=None):
+def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_bg=None,
+                          enable_subtitles=None, slide_pause=None):
     """
     用留档素材重新合成成片（同步执行，不涉及任何云端调用、不产生费用）。
 
@@ -398,13 +399,19 @@ def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=No
     os.makedirs(work, exist_ok=True)
 
     video_mode = manifest.get('video_mode', 'presenter')
-    is_circle = (pip_layout or {}).get('style') == 'circle'
-    base_slide_mode = "default" if is_circle else "studio"
-    bg_key = (studio_bg or (pip_layout or {}).get('studio_bg') or manifest.get('studio_bg') or 'tech').strip()
+    has_any_dh = any(bool(p.get('has_dh')) for p in manifest.get('pages', []))
+    eff_layout = pip_layout if pip_layout is not None else (manifest.get('pip_layout') or {})
+    is_circle = has_any_dh and eff_layout.get('style') == 'circle'
+    base_slide_mode = "default" if is_circle else ("studio" if has_any_dh else video_mode)
+    bg_key = (studio_bg or eff_layout.get('studio_bg') or manifest.get('studio_bg') or 'tech').strip()
     if bg_key not in STUDIO_BG_PRESETS:
         bg_key = 'tech'
     use_subtitles = bool(manifest.get('enable_subtitles', False) if enable_subtitles is None else enable_subtitles)
-    c_pos = (pip_layout or {}).get('circle_position', 'bottom_right')
+    if slide_pause is None:
+        pause_sec = float(manifest.get('slide_pause', 0.0) or 0.0)
+    else:
+        pause_sec = round(max(0.0, min(3.0, float(slide_pause or 0.0))), 2)
+    c_pos = eff_layout.get('circle_position', 'bottom_right')
     seg_paths = []
 
     async def _render_all():
@@ -419,22 +426,25 @@ def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=No
                 # 数字人页：圆形模式用全屏 PPT 作底层，演播室模式用演播室视频作底层
                 base_vid = os.path.join(work, f"base_{p['page_num']}.mp4")
                 await render_slide_video(p['image'], p['audio'], base_vid,
-                                         video_mode=base_slide_mode, studio_bg=bg_key)
+                                         video_mode=base_slide_mode, studio_bg=bg_key,
+                                         slide_pause=pause_sec)
                 if os.path.exists(base_vid):
                     composite_pip(ppt_image=None,
                                   avatar_video=p['avatar_video'],
                                   alpha_matte=p['alpha_matte'],
                                   audio_path=p['audio'],
                                   output_path=seg,
-                                  layout=pip_layout,
-                                  base_video=base_vid)
+                                  layout=eff_layout,
+                                  base_video=base_vid,
+                                  slide_pause=pause_sec)
                     os.remove(base_vid)
                 sub_style = 'circle' if is_circle else 'studio'
             else:
                 # 非数字人页：与数字人页底层分辨率保持一致，确保 concat -c copy 无缝拼接
                 mode = base_slide_mode if video_mode == "presenter" else video_mode
                 await render_slide_video(p['image'], p['audio'], seg,
-                                         video_mode=mode, studio_bg=bg_key)
+                                         video_mode=mode, studio_bg=bg_key,
+                                         slide_pause=pause_sec)
                 sub_style = 'studio' if mode == 'studio' else 'default'
             if os.path.exists(seg):
                 if use_subtitles and p.get('notes_display'):
@@ -450,18 +460,24 @@ def recompose_with_layout(session_id, pip_layout, output_path=None, studio_bg=No
         raise FileNotFoundError("没有可用于重合成的页面素材")
 
     if not output_path:
-        if is_circle:
+        if has_any_dh and is_circle:
             pos_abbr = {
                 'bottom_right': 'br', 'bottom_left': 'bl',
                 'top_right': 'tr', 'top_left': 'tl',
             }.get(c_pos, 'br')
-            cbg_key = (pip_layout or {}).get('circle_bg', 'soft_blue')
-            cr = int(round(float((pip_layout or {}).get('circle_ratio') or 0.24) * 100))
+            cbg_key = eff_layout.get('circle_bg', 'soft_blue')
+            cr = int(round(float(eff_layout.get('circle_ratio') or 0.24) * 100))
             tag = f"c_{pos_abbr}_{cbg_key}_{cr}"
-        else:
-            ratio = (pip_layout or {}).get('height_ratio')
+        elif has_any_dh:
+            ratio = eff_layout.get('height_ratio')
             r_tag = f"r{int(round(float(ratio) * 100))}" if ratio else "recomposed"
             tag = f"{r_tag}_{bg_key}" if bg_key != 'tech' else r_tag
+        else:
+            tag = f"studio_{bg_key}" if video_mode == "studio" else "recomp"
+        if pause_sec > 0.01:
+            tag = f"{tag}_p{int(round(pause_sec * 10))}"
+        else:
+            tag = f"{tag}_p0"
         if use_subtitles:
             tag = f"{tag}_sub"
         output_path = os.path.join(
@@ -810,12 +826,59 @@ def _normalize_years_for_tts(text: str) -> str:
     return text
 
 
+def _clean_slide_notes(raw_notes: str) -> str:
+    """规范化 PPT 讲稿换行：行尾已有标点时不追加多余逗号，避免出现 '。，' / '！，' / '，，'。"""
+    if not raw_notes:
+        return ""
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", raw_notes) if ln.strip()]
+    if not lines:
+        return ""
+    out = lines[0]
+    end_punct = "。！？；，、：.!?;,:—–…"
+    for ln in lines[1:]:
+        if out and out[-1] in end_punct:
+            out += ln
+        else:
+            out += "，" + ln
+    # 清理原稿中可能残留的 '。，' / '！，' / '？，' / '；，' / 重复逗号
+    out = re.sub(r"([。！？；.!?;])[，,]+", r"\1", out)
+    out = re.sub(r"[，,]{2,}", "，", out)
+    return out.strip()
+
+
+def _normalize_symbols_for_tts(text: str) -> str:
+    """将讲稿中容易被 TTS 吞掉的 '+' / '＋'（如 '自主 + 学用结合'、'AI+教育'）转为 '加'。"""
+    if not text or ("+" not in text and "＋" not in text):
+        return text
+    # 两侧均为中文/字母/数字/括号/引号时转为“加”；自动跳过 C++、+10% 等
+    return re.sub(
+        r'(?<=[\u4e00-\u9fffA-Za-z0-9\)）】》"”\'’])\s*[+＋]\s*(?![0-9]+(?:\.[0-9]+)?%)(?=[\u4e00-\u9fffA-Za-z0-9\(（【《"“\'’])',
+        "加",
+        text,
+    )
+
+
+def _normalize_prosody_for_tts(text: str) -> str:
+    """常见中文歧义词断句优化（仅用于 TTS 朗读，硬字幕仍保留原文）。
+
+    例：
+      '四项目的：' -> '四项、目的：'（避免被切分成 '四/项目/的'）
+    """
+    if not text:
+        return text
+    # “数量/多/各/每 + 项 + 目的”易被误切分为“项目+的”，插入顿号强制正确断词
+    text = re.sub(r"([一二三四五六七八九十两多各每\d]+项)目的", r"\1、目的", text)
+    return text
+
+
 def _normalize_text_for_tts(text: str) -> str:
-    """TTS 朗读前统一文本规范化（邮箱 + 4 位年份）。展示用硬字幕仍保留原文。"""
+    """TTS 朗读前统一文本规范化（邮箱 + 4 位年份 + 加号符号 + 歧义断词）。展示用硬字幕仍保留原文。"""
     if not text:
         return text
     text = _normalize_emails_for_tts(text)
     text = _normalize_years_for_tts(text)
+    text = _normalize_symbols_for_tts(text)
+    text = _normalize_prosody_for_tts(text)
     return text
 
 
@@ -840,10 +903,12 @@ def _split_long_text(text, max_length=200):
     for idx, char in enumerate(text):
         current_segment += char
 
-        # 排除小数点（如 3.0 / 0.81%）与省略号（...），不作为句末断句点
+        # 排除小数点（3.0）、域名/邮箱点号（qq.com / edu.cn / v3.5）与省略号（...），不作为句末断句点
         is_non_sentence_dot = (
             char == '.' and (
-                (0 < idx < len(text) - 1 and text[idx - 1].isdigit() and text[idx + 1].isdigit())
+                (0 < idx < len(text) - 1
+                 and text[idx - 1].isascii() and text[idx - 1].isalnum()
+                 and text[idx + 1].isascii() and text[idx + 1].isalnum())
                 or (idx > 0 and text[idx - 1] == '.')
                 or (idx + 1 < len(text) and text[idx + 1] == '.')
             )
@@ -1298,10 +1363,12 @@ async def _generate_dashscope(text, output_file, voice_id, speed=1.0, instruct_t
 
 async def text_to_speech_wrapper(text, output_file, semaphore, voice_name,
                                   prompt_wav=None, prompt_text="",
-                                  registered_spk_id=None, api_url=None, page_num=None, api_urls=None):
+                                  registered_spk_id=None, api_url=None, page_num=None, api_urls=None,
+                                  tts_provider=None):
     async with semaphore:
         if not text.strip(): return True
         t0 = _time.time()
+        effective_provider = (tts_provider or TTS_PROVIDER).lower()
 
         # 🔧 自动检测音色类型：Neural 格式音色（Edge TTS）不走 CosyVoice
         is_neural_voice = isinstance(voice_name, str) and "Neural" in voice_name
@@ -1309,14 +1376,14 @@ async def text_to_speech_wrapper(text, output_file, semaphore, voice_name,
         if is_neural_voice:
             # Edge TTS 格式（如 zh-CN-XiaoxiaoNeural）→ 走 Edge TTS
             result = await _generate_edge(text, output_file, voice_name)
-        elif TTS_PROVIDER == "dashscope":
+        elif effective_provider == "dashscope":
             voice_id = registered_spk_id or voice_name
             result = await _generate_dashscope(text, output_file, voice_id)
-        elif TTS_PROVIDER == "cosyvoice":
+        elif effective_provider == "cosyvoice":
             result = await _generate_cosyvoice(text, output_file, voice_name,
                                                prompt_wav, prompt_text,
                                                registered_spk_id, api_url, page_num, api_urls)
-        elif TTS_PROVIDER == "azure":
+        elif effective_provider == "azure":
             result = await _generate_azure(text, output_file, voice_name)
         else:
             result = await _generate_edge(text, output_file, voice_name)
@@ -1348,12 +1415,14 @@ def build_random_filter(duration):
     else: vf = f"boxblur=luma_radius=20:luma_power=1:enable='between(t,0,0.5)+between(t,{duration-0.5},{duration})',fade=t=in:st=0:d=0.5,fade=t=out:st={duration-0.5}:d=0.5"
     return vf, chosen
 
-# --- 4. 渲染单页 (支持多模式与多学科演播室背景) ---
+# --- 4. 渲染单页 (支持多模式、多学科演播室背景与换页停顿) ---
 async def render_slide_video(img_path, audio_path, output_video_path, video_mode="studio",
-                             effect_override=None, studio_bg="tech"):
+                             effect_override=None, studio_bg="tech", slide_pause=0.0):
     if os.path.exists(output_video_path): os.remove(output_video_path)
     duration = get_audio_duration(audio_path)
-    raw_effect_filter, _ = build_random_filter(duration)
+    pause = max(0.0, min(3.0, float(slide_pause or 0.0)))
+    total_dur = duration + pause
+    raw_effect_filter, _ = build_random_filter(total_dur)
 
     cmd = []
     
@@ -1364,32 +1433,67 @@ async def render_slide_video(img_path, audio_path, output_video_path, video_mode
         w, h = SCREEN_LAYOUT['w'], SCREEN_LAYOUT['h']
         x, y = SCREEN_LAYOUT['x'], SCREEN_LAYOUT['y']
         
-        # 复杂滤镜链
-        filter_complex = (
-            f"[1:v]scale={w}:{h},setsar=1,{raw_effect_filter}[ppt];"
-            f"[0:v][ppt]overlay=x={x}:y={y}:shortest=1[outv]"
-        )
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-i", bg_path,
-            "-loop", "1", "-i", img_path,
-            "-i", audio_path,
-            "-filter_complex", filter_complex,
-            "-map", "[outv]", "-map", "2:a",
-            "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p", "-shortest",
-            output_video_path
-        ]
+        if pause > 0.01:
+            filter_complex = (
+                f"[1:v]scale={w}:{h},setsar=1,{raw_effect_filter}[ppt];"
+                f"[0:v][ppt]overlay=x={x}:y={y}:shortest=1[outv];"
+                f"[2:a]apad=pad_dur={pause:.3f}[outa]"
+            )
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-i", bg_path,
+                "-loop", "1", "-i", img_path,
+                "-i", audio_path,
+                "-filter_complex", filter_complex,
+                "-map", "[outv]", "-map", "[outa]",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-t", f"{total_dur:.3f}",
+                output_video_path
+            ]
+        else:
+            filter_complex = (
+                f"[1:v]scale={w}:{h},setsar=1,{raw_effect_filter}[ppt];"
+                f"[0:v][ppt]overlay=x={x}:y={y}:shortest=1[outv]"
+            )
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-i", bg_path,
+                "-loop", "1", "-i", img_path,
+                "-i", audio_path,
+                "-filter_complex", filter_complex,
+                "-map", "[outv]", "-map", "2:a",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p", "-shortest",
+                output_video_path
+            ]
         
     # 🌟 模式二：默认模式 (全屏PPT，无背景)
     else:
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-i", img_path, # 只有一个视频输入
-            "-i", audio_path,
-            "-vf", raw_effect_filter,     # 直接应用转场滤镜
-            "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p", "-shortest",
-            output_video_path
-        ]
+        if pause > 0.01:
+            filter_complex = (
+                f"[0:v]{raw_effect_filter}[outv];"
+                f"[1:a]apad=pad_dur={pause:.3f}[outa]"
+            )
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-i", img_path,
+                "-i", audio_path,
+                "-filter_complex", filter_complex,
+                "-map", "[outv]", "-map", "[outa]",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-t", f"{total_dur:.3f}",
+                output_video_path
+            ]
+        else:
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-i", img_path, # 只有一个视频输入
+                "-i", audio_path,
+                "-vf", raw_effect_filter,     # 直接应用转场滤镜
+                "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p", "-shortest",
+                output_video_path
+            ]
 
     try:
         process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -1410,16 +1514,22 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                               dh_pages=None, digital_human_photo=None, pose_assignments=None,
                               dh_provider='echomimic', pip_layout=None, dh_engine=None, dh_expressiveness=None,
                               studio_bg="tech", enable_subtitles=False,
-                              tts_speed=1.0, tts_style="default", tts_style_custom=""):
+                              tts_speed=1.0, tts_style="default", tts_style_custom="",
+                              slide_pause=0.8, tts_provider=None):
     total_slides = 0
+    effective_provider = (tts_provider or TTS_PROVIDER).lower()
     try:
         tts_speed = max(0.5, min(2.0, float(tts_speed or 1.0)))
     except (TypeError, ValueError):
         tts_speed = 1.0
+    try:
+        slide_pause = round(max(0.0, min(3.0, float(slide_pause if slide_pause is not None else 0.8))), 2)
+    except (TypeError, ValueError):
+        slide_pause = 0.8
     tts_instruct = resolve_tts_instruct(tts_style, tts_style_custom)
 
     # 动态选择语音引擎与实例设置
-    if TTS_PROVIDER == "dashscope":
+    if effective_provider == "dashscope":
         COSYVOICE_API_URLS = []
         # 🔧 设为 1：阿里云百炼 CosyVoice 声音复刻服务对同个自定义 Voice ID 的并发有严格限制
         # 设置单任务内单并发顺序请求，彻底规避 [cosyvoice]Engine return error code: 530 并发冲突错误
@@ -1468,7 +1578,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     # 🆕 检查是否使用已保存的用户音色
     registered_spk_id = voice_name.get("registered_speaker_id") if isinstance(voice_name, dict) else None
 
-    if TTS_PROVIDER == "dashscope":
+    if effective_provider == "dashscope":
         if registered_spk_id and registered_spk_id.startswith('u'):
             import db
             # 1. 尝试从数据库获取已有的云端映射 Voice ID
@@ -1532,7 +1642,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                         else:
                             print(f"[DASH_MIGRATE] 自动迁移失败：未找到本地 WAV 文件 {local_wav_path}")
 
-    if TTS_PROVIDER != "dashscope":
+    if effective_provider != "dashscope":
         if not registered_spk_id and real_voice_name == "zero_shot" and prompt_wav:
             # 临时克隆模式：需要预注册到所有动态发现的实例
             update_progress(session_id, "parse", 0, 0, "正在预注册教师音色...")
@@ -1576,7 +1686,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     for i, slide in enumerate(prs.slides):
         idx = i + 1
         raw_notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide and slide.notes_slide.notes_text_frame else ""
-        notes_display = raw_notes.replace('\n', '，').strip()
+        notes_display = _clean_slide_notes(raw_notes)
         notes = _normalize_text_for_tts(notes_display)
         img, aud, vid = os.path.join(img_dir, f"{idx}.png"), os.path.join(temp_dir, f"audio_{idx}.wav"), os.path.join(vid_dir, f"seg_{idx}.mp4")
         if not os.path.exists(img): continue
@@ -1590,7 +1700,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     # ── 阶段 2：语音合成 ──
     tts_done = 0
     tts_total_start = _time.time()
-    num_servers = len(COSYVOICE_API_URLS) if TTS_PROVIDER != "dashscope" else 1
+    num_servers = len(COSYVOICE_API_URLS) if effective_provider != "dashscope" else 1
     tts_failed = []
 
     # 收集需要合成的页面
@@ -1598,7 +1708,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     tts_need = len(tts_items)
 
     if tts_items:
-        if TTS_PROVIDER == "dashscope":
+        if effective_provider == "dashscope":
             update_progress(session_id, "tts", 0, total_slides,
                             f"正在使用阿里云百炼合成语音，共 {tts_need} 页...")
 
@@ -1993,7 +2103,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                     from digital_human import composite_pip
                     base_vid = d['vid'].replace('.mp4', '_base.mp4')
                     await render_slide_video(d['img'], d['aud'], base_vid,
-                                             video_mode=dh_base_mode, studio_bg=studio_bg)
+                                             video_mode=dh_base_mode, studio_bg=studio_bg,
+                                             slide_pause=slide_pause)
                     if os.path.exists(base_vid):
                         composite_pip(
                             ppt_image=None,
@@ -2002,7 +2113,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                             audio_path=d['aud'],
                             output_path=d['vid'],
                             layout=pip_layout,
-                            base_video=base_vid
+                            base_video=base_vid,
+                            slide_pause=slide_pause,
                         )
                         if os.path.exists(base_vid):
                             os.remove(base_vid)
@@ -2012,22 +2124,26 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                 except Exception as e:
                     print(f"[WARN] 第{idx+1}页数字人合成失败: {e}，回退到 {dh_base_mode} 模式")
                     result = await render_slide_video(d['img'], d['aud'], d['vid'],
-                                                      video_mode=dh_base_mode, studio_bg=studio_bg)
+                                                      video_mode=dh_base_mode, studio_bg=studio_bg,
+                                                      slide_pause=slide_pause)
             elif video_mode == "presenter" and dh_pages and (idx + 1) in dh_pages:
                 # 选中了数字人但生成失败的页面：保持对应底图画风（无数字人）
                 sub_layout_style = "studio" if dh_base_mode == "studio" else "default"
                 print(f"[WARN] 第{idx+1}页数字人缺失，按 {dh_base_mode} 模式渲染（无数字人）")
                 result = await render_slide_video(d['img'], d['aud'], d['vid'],
-                                                  video_mode=dh_base_mode, studio_bg=studio_bg)
+                                                  video_mode=dh_base_mode, studio_bg=studio_bg,
+                                                  slide_pause=slide_pause)
             elif video_mode == "presenter":
                 # 未选中页面：全屏模式
                 sub_layout_style = "default"
-                result = await render_slide_video(d['img'], d['aud'], d['vid'], video_mode="default")
+                result = await render_slide_video(d['img'], d['aud'], d['vid'],
+                                                  video_mode="default", slide_pause=slide_pause)
             else:
                 # 其他模式：原有逻辑
                 sub_layout_style = "studio" if video_mode == "studio" else "default"
                 result = await render_slide_video(d['img'], d['aud'], d['vid'],
-                                                  video_mode=video_mode, studio_bg=studio_bg)
+                                                  video_mode=video_mode, studio_bg=studio_bg,
+                                                  slide_pause=slide_pause)
 
             # 硬字幕烧录（用户勾选时，在单页成片/数字人合成后叠在最上层）
             if result and enable_subtitles and d.get('notes_display'):
@@ -2066,13 +2182,15 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     # 数字人产物本身在 heygen_work/ 下不会被删，但幻灯片图和分段音频在 temp_dir
     # 里，清掉就再也重建不了。存图+音频（而不是存渲染好的分段视频）体积小得多，
     # 且足以重渲任意页面。
-    if dh_results:
-        try:
-            _save_recompose_manifest(session_id, output_video_path, slides_data,
-                                     dh_results, dh_pages, video_mode, pip_layout,
-                                     studio_bg=studio_bg, enable_subtitles=enable_subtitles)
-        except Exception as e:
-            print(f"[WARN] 重合成素材保存失败（不影响本次成片）: {e}")
+    # 所有模式任务均留档轻量化重合成素材（幻灯片图 + 分段音频 + 讲稿），
+    # 以便生成后零费用调整换页停顿、硬字幕、演播室背景及数字人版式。
+    try:
+        _save_recompose_manifest(session_id, output_video_path, slides_data,
+                                 dh_results or {}, dh_pages, video_mode, pip_layout,
+                                 studio_bg=studio_bg, enable_subtitles=enable_subtitles,
+                                 slide_pause=slide_pause)
+    except Exception as e:
+        print(f"[WARN] 重合成素材保存失败（不影响本次成片）: {e}")
 
     cleanup_folder(temp_dir)
     # 只清理临时音色（p2v_ 前缀），不清理用户已保存的音色（u 前缀）

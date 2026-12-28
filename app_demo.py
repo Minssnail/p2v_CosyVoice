@@ -624,13 +624,16 @@ def index():
     except Exception as e:
         print(f"[WARN][DEMO] 读取数字人模型清单失败: {e}")
 
-    from ppt2video_engine import STUDIO_BG_PRESETS, TTS_STYLE_PRESETS
+    from ppt2video_engine import STUDIO_BG_PRESETS, TTS_STYLE_PRESETS, DASHSCOPE_MODEL
     return render_template('index.html', user=user, voices=voices,
                            digital_humans=digital_humans,
                            dh_engines=dh_engines,
                            dh_default_engine=dh_default_engine,
                            studio_bg_presets=STUDIO_BG_PRESETS,
                            tts_style_presets=TTS_STYLE_PRESETS,
+                           allow_tts_switch=True,
+                           default_tts_provider='cosyvoice',
+                           dashscope_model=DASHSCOPE_MODEL,
                            digital_human_enabled=True)
 
 

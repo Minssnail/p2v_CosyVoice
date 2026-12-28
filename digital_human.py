@@ -476,6 +476,7 @@ def _composite_circle_pip(
     output_path: str,
     cfg: dict,
     is_base_video: bool,
+    slide_pause: float = 0.0,
 ) -> str:
     """
     圆形头像模式合成：将数字人以头肩近景居中嵌入抗锯齿圆形画框，
@@ -530,13 +531,19 @@ def _composite_circle_pip(
           f"位置={CIRCLE_POSITIONS[position]}, 底色={CIRCLE_BG_PRESETS[bg_key]['label']}, "
           f"头肩裁切={side}x{side}@{crop_x},{crop_y}")
 
+    pause = max(0.0, min(3.0, float(slide_pause or 0.0)))
+    tpad_expr = f",tpad=stop_mode=clone:stop_duration={pause + 0.5:.3f}" if pause > 0.01 else ""
+    audio_pad = f";[6:a]apad=pad_dur={pause:.3f}[outa]" if pause > 0.01 else ""
+    audio_map = "[outa]" if pause > 0.01 else "6:a"
+
     fc = (
         f"[2:v][3:v]alphamerge,crop={side}:{side}:{crop_x}:{crop_y},"
         f"scale={D}:{D}:flags=lanczos[person];"
         f"[1:v][person]overlay=0:0:shortest=1,format=rgba[boxed];"
-        f"[boxed][4:v]alphamerge[circled];"
+        f"[boxed][4:v]alphamerge{tpad_expr}[circled];"
         f"[0:v][circled]overlay={ox}:{oy}:shortest=1[with_dh];"
         f"[with_dh][5:v]overlay={ox}:{oy}[vout]"
+        f"{audio_pad}"
     )
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
@@ -552,7 +559,7 @@ def _composite_circle_pip(
         "-loop", "1", "-i", ring_path,    # 5: 外圈细描边
         "-i", audio_path,                 # 6: 音频
         "-filter_complex", fc,
-        "-map", "[vout]", "-map", "6:a",
+        "-map", "[vout]", "-map", audio_map,
         "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "5M", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k",
         "-shortest",
@@ -671,6 +678,7 @@ def composite_pip(
     output_path: str,
     layout: dict | None = None,
     base_video: str | None = None,
+    slide_pause: float = 0.0,
 ) -> str:
     """
     核心合成函数 — 将数字人视频以画中画方式叠加到 PPT 幻灯片画面上。
@@ -724,6 +732,7 @@ def composite_pip(
             output_path=output_path,
             cfg=cfg,
             is_base_video=bool(base_video),
+            slide_pause=slide_pause,
         )
 
     aw = cfg.get("avatar_width", 480)
@@ -825,8 +834,12 @@ def composite_pip(
                        f"scale={aw}:{ah}:force_original_aspect_ratio=decrease,"
                        f"pad={aw}:{ah}:(ow-iw)/2:{pad_y}:color=black[matte_scaled]")
 
-    # Step 3: alphamerge — 用蒙版为数字人视频添加透明通道
-    filters.append("[avatar_scaled][matte_scaled]alphamerge[fg]")
+    # Step 3: alphamerge — 用蒙版为数字人视频添加透明通道（含换页停顿尾部静帧延长）
+    pause = max(0.0, min(3.0, float(slide_pause or 0.0)))
+    if pause > 0.01:
+        filters.append(f"[avatar_scaled][matte_scaled]alphamerge,tpad=stop_mode=clone:stop_duration={pause + 0.5:.3f}[fg]")
+    else:
+        filters.append("[avatar_scaled][matte_scaled]alphamerge[fg]")
 
     # 叠加位置：水平靠右；垂直按 valign 决定贴底还是居中
     # x = W - w - padding_x
@@ -861,6 +874,10 @@ def composite_pip(
             f"[0:v][fg]overlay={overlay_x}:{overlay_y}:format=auto[vout]"
         )
 
+    if pause > 0.01:
+        filters.append(f"[3:a]apad=pad_dur={pause:.3f}[outa]")
+    audio_map = "[outa]" if pause > 0.01 else "3:a"
+
     filter_complex = ";".join(filters)
 
     # ── 构建 FFmpeg 命令 ──
@@ -883,7 +900,7 @@ def composite_pip(
         "-filter_complex", filter_complex,
         # 映射输出
         "-map", "[vout]",
-        "-map", "3:a",
+        "-map", audio_map,
         # 视频编码: NVIDIA 硬件加速
         "-c:v", "h264_nvenc",
         "-preset", "p4",

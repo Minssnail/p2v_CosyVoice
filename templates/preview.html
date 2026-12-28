@@ -28,19 +28,67 @@
             </video>
         </div>
 
-        <!-- 🆕 数字人版式与比例零费用重合成（仅当该任务留有可重合成素材时显示） -->
+        <!-- 🆕 零费用重合成面板（所有留有素材的任务均支持调整换页停顿、硬字幕、演播室背景与数字人版式） -->
         <div id="recompose-panel" class="hidden mb-6 p-5 rounded-xl bg-gray-50 border border-gray-200">
             <div class="flex items-start justify-between mb-3">
                 <div>
-                    <h2 class="font-semibold text-gray-800">调整数字人版式与外观（零费用重合成）</h2>
+                    <h2 id="recomp-panel-title" class="font-semibold text-gray-800">调整视频外观、换页停顿与字幕（零费用重合成）</h2>
                     <p class="text-xs text-gray-500 mt-1">
-                        复用已生成的数字人重新合成，<b>不重新调用云端、不产生费用</b>；结果保存为新文件，原视频保留。
+                        复用已生成的语音与数字人重新合成，<b>不重新调用云端、不产生费用</b>；结果保存为新文件，原视频保留。
                     </p>
                 </div>
             </div>
 
-            <!-- 版式切换 Tab -->
-            <div class="grid grid-cols-2 gap-2.5 mb-3">
+            <!-- 通用参数：换页停顿 + 硬字幕开关（全模式可用） -->
+            <div class="space-y-3 mb-4">
+                <div>
+                    <div class="text-xs font-semibold text-gray-600 mb-1.5">换页停顿时长</div>
+                    <div class="grid grid-cols-5 gap-2">
+                        <button type="button" data-pause="0"   class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">0s 无停顿</button>
+                        <button type="button" data-pause="0.5" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">0.5s 轻快</button>
+                        <button type="button" data-pause="0.8" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">0.8s 从容</button>
+                        <button type="button" data-pause="1.2" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">1.2s 舒缓</button>
+                        <button type="button" data-pause="1.8" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">1.8s 留白</button>
+                    </div>
+                </div>
+
+                <div id="recomp-sub-wrap" class="hidden">
+                    <label class="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white cursor-pointer hover:border-blue-300 transition">
+                        <div class="flex items-center gap-2">
+                            <span class="text-sm">📝</span>
+                            <span class="text-xs font-semibold text-gray-700">自动配硬字幕</span>
+                            <span class="text-[11px] text-gray-400">（按原讲稿烧录底部中文字幕，零费用）</span>
+                        </div>
+                        <input type="checkbox" id="recomp-enable-subtitles" class="w-4 h-4 accent-blue-600 rounded cursor-pointer">
+                    </label>
+                </div>
+            </div>
+
+            <!-- 非数字人任务（演播室 / 标准全屏）专属区域 -->
+            <div id="recomp-general-box" class="hidden space-y-3 mb-4">
+                {% if studio_bg_presets %}
+                <div id="recomp-general-bg-wrap" class="hidden">
+                    <div class="text-xs font-semibold text-gray-600 mb-1.5">演播室背景风格</div>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {% for bg_key, bg_info in studio_bg_presets.items() %}
+                        <button type="button" data-sbg="{{ bg_key }}"
+                                class="rc-sbg-btn p-1.5 rounded-xl border-2 {% if bg_key == 'tech' %}border-blue-500 bg-blue-50{% else %}border-gray-200 bg-white hover:border-blue-300{% endif %} transition flex flex-col items-center">
+                            <img src="/static/assets/{{ bg_info.file }}" alt="{{ bg_info.label }}"
+                                 class="w-full aspect-[16/10] object-cover rounded-md border border-gray-100">
+                            <span class="text-[11px] font-semibold text-gray-700 mt-1">{{ bg_info.label }}</span>
+                        </button>
+                        {% endfor %}
+                    </div>
+                </div>
+                {% endif %}
+                <button type="button" id="recomp-general-submit"
+                        class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition shadow-sm">
+                    ✨ 按以上参数零费用重合成
+                </button>
+            </div>
+
+            <!-- 数字人版式切换 Tab（仅含数字人任务显示） -->
+            <div id="recomp-dh-tabs" class="hidden grid grid-cols-2 gap-2.5 mb-3">
                 <button type="button" data-style="studio"
                         class="recomp-style-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 text-blue-700 text-xs font-bold transition text-center">
                     🖥️ 演播室半身模式
@@ -51,20 +99,8 @@
                 </button>
             </div>
 
-            <!-- 🆕 零费用重合成硬字幕开关（仅当任务留档了讲稿时显示） -->
-            <div id="recomp-sub-wrap" class="hidden mb-4">
-                <label class="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-50 cursor-pointer hover:border-blue-300 transition">
-                    <div class="flex items-center gap-2">
-                        <span class="text-sm">📝</span>
-                        <span class="text-xs font-semibold text-gray-700">自动配硬字幕</span>
-                        <span class="text-[11px] text-gray-400">（按原讲稿烧录底部中文字幕，零费用）</span>
-                    </div>
-                    <input type="checkbox" id="recomp-enable-subtitles" class="w-4 h-4 accent-blue-600 rounded cursor-pointer">
-                </label>
-            </div>
-
             <!-- 演播室半身模式：学科背景 + 3 档高度比例 + 一键重合成 -->
-            <div id="recomp-studio-box" class="space-y-3 mb-4">
+            <div id="recomp-studio-box" class="hidden space-y-3 mb-4">
                 {% if studio_bg_presets %}
                 <div>
                     <div class="text-xs font-semibold text-gray-600 mb-1.5">演播室背景风格</div>
@@ -165,15 +201,22 @@
         const status    = document.getElementById('recompose-status');
         const studioBox = document.getElementById('recomp-studio-box');
         const circleBox = document.getElementById('recomp-circle-box');
+        const dhTabs = document.getElementById('recomp-dh-tabs');
+        const generalBox = document.getElementById('recomp-general-box');
+        const generalBgWrap = document.getElementById('recomp-general-bg-wrap');
+        const generalSubmit = document.getElementById('recomp-general-submit');
         const studioSubmit = document.getElementById('recomp-studio-submit');
         const circleSubmit = document.getElementById('recomp-circle-submit');
         const subWrap = document.getElementById('recomp-sub-wrap');
         const subCheck = document.getElementById('recomp-enable-subtitles');
 
         const _rcState = {
+            hasDh: false,
+            videoMode: 'studio',
             style: 'studio',
             ratio: '0.6667',
             studioBg: 'tech',
+            pause: '0.8',
             pos: 'bottom_right',
             cratio: '0.24',
             cbg: 'soft_blue',
@@ -207,6 +250,14 @@
         const SBG_IDLE    = 'rc-sbg-btn p-1.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-300 transition flex flex-col items-center';
         const RAT_ACTIVE  = 'ratio-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 text-blue-700 transition text-center';
         const RAT_IDLE    = 'ratio-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 text-gray-700 transition text-center';
+        const PAUSE_ACTIVE = 'rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
+        const PAUSE_IDLE   = 'rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300';
+
+        document.querySelectorAll('.rc-pause-btn').forEach(b =>
+            b.addEventListener('click', () => {
+                _rcState.pause = b.dataset.pause;
+                _syncGroup('.rc-pause-btn', 'pause', _rcState.pause, PAUSE_ACTIVE, PAUSE_IDLE);
+            }));
 
         document.querySelectorAll('.recomp-style-btn').forEach(b =>
             b.addEventListener('click', () => _setStyleTab(b.dataset.style)));
@@ -242,42 +293,65 @@
             .then(d => {
                 if (d.available) {
                     panel.classList.remove('hidden');
-                    status.textContent = `该任务第 ${d.dh_pages.join('、')} 页含数字人，可零费用切换版式、背景、比例与配色。`;
-                    if (d.current_style) _setStyleTab(d.current_style);
+                    _rcState.hasDh = Boolean(d.has_dh);
+                    _rcState.videoMode = d.video_mode || 'studio';
+                    if (d.current_slide_pause !== undefined && d.current_slide_pause !== null) {
+                        const pNum = Number(d.current_slide_pause);
+                        const nearestP = ['0', '0.5', '0.8', '1.2', '1.8'].reduce((a, b) =>
+                            Math.abs(Number(b) - pNum) < Math.abs(Number(a) - pNum) ? b : a
+                        );
+                        _rcState.pause = nearestP;
+                        _syncGroup('.rc-pause-btn', 'pause', _rcState.pause, PAUSE_ACTIVE, PAUSE_IDLE);
+                    }
                     if (d.current_studio_bg) {
                         _rcState.studioBg = d.current_studio_bg;
                         _syncGroup('.rc-sbg-btn', 'sbg', _rcState.studioBg, SBG_ACTIVE, SBG_IDLE);
-                    }
-                    if (d.current_ratio) {
-                        const rNum = Number(d.current_ratio);
-                        const nearest = ['0.6667', '0.5', '0.3333'].reduce((a, b) =>
-                            Math.abs(Number(b) - rNum) < Math.abs(Number(a) - rNum) ? b : a
-                        );
-                        _rcState.ratio = nearest;
-                        _syncGroup('.ratio-btn', 'ratio', _rcState.ratio, RAT_ACTIVE, RAT_IDLE);
                     }
                     if (d.has_subtitle_notes && subWrap && subCheck) {
                         subWrap.classList.remove('hidden');
                         subCheck.checked = Boolean(d.current_enable_subtitles);
                     }
-                    if (d.current_circle_position) {
-                        _rcState.pos = d.current_circle_position;
-                        _syncGroup('.rc-pos-btn', 'pos', _rcState.pos, POS_ACTIVE, POS_IDLE);
-                    }
-                    if (d.current_circle_bg) {
-                        _rcState.cbg = d.current_circle_bg;
-                        _syncGroup('.rc-bg-btn', 'cbg', _rcState.cbg, BG_ACTIVE, BG_IDLE);
-                    }
-                    if (d.current_circle_ratio) {
-                        _rcState.cratio = String(d.current_circle_ratio);
-                        _syncGroup('.rc-size-btn', 'cratio', _rcState.cratio, SIZE_ACTIVE, SIZE_IDLE);
+                    if (_rcState.hasDh) {
+                        status.textContent = `该任务第 ${d.dh_pages.join('、')} 页含数字人，可零费用切换版式、背景、换页停顿与硬字幕。`;
+                        dhTabs?.classList.remove('hidden');
+                        generalBox?.classList.add('hidden');
+                        _setStyleTab(d.current_style || 'studio');
+                        if (d.current_ratio) {
+                            const rNum = Number(d.current_ratio);
+                            const nearest = ['0.6667', '0.5', '0.3333'].reduce((a, b) =>
+                                Math.abs(Number(b) - rNum) < Math.abs(Number(a) - rNum) ? b : a
+                            );
+                            _rcState.ratio = nearest;
+                            _syncGroup('.ratio-btn', 'ratio', _rcState.ratio, RAT_ACTIVE, RAT_IDLE);
+                        }
+                        if (d.current_circle_position) {
+                            _rcState.pos = d.current_circle_position;
+                            _syncGroup('.rc-pos-btn', 'pos', _rcState.pos, POS_ACTIVE, POS_IDLE);
+                        }
+                        if (d.current_circle_bg) {
+                            _rcState.cbg = d.current_circle_bg;
+                            _syncGroup('.rc-bg-btn', 'cbg', _rcState.cbg, BG_ACTIVE, BG_IDLE);
+                        }
+                        if (d.current_circle_ratio) {
+                            _rcState.cratio = String(d.current_circle_ratio);
+                            _syncGroup('.rc-size-btn', 'cratio', _rcState.cratio, SIZE_ACTIVE, SIZE_IDLE);
+                        }
+                    } else {
+                        status.textContent = '可零费用调整换页停顿、硬字幕开关' + (_rcState.videoMode === 'studio' ? '与演播室背景。' : '。');
+                        dhTabs?.classList.add('hidden');
+                        studioBox?.classList.add('hidden');
+                        circleBox?.classList.add('hidden');
+                        generalBox?.classList.remove('hidden');
+                        if (_rcState.videoMode === 'studio') {
+                            generalBgWrap?.classList.remove('hidden');
+                        }
                     }
                 }
             })
             .catch(() => {});
 
         async function _doRecompose(fd) {
-            const btns = document.querySelectorAll('#recomp-studio-submit, #recomp-circle-submit');
+            const btns = document.querySelectorAll('#recomp-general-submit, #recomp-studio-submit, #recomp-circle-submit');
             btns.forEach(b => { b.disabled = true; b.classList.add('opacity-50', 'cursor-not-allowed'); });
             status.innerHTML = '⏳ 正在用已有素材重新合成，请稍候（不产生费用）...';
             try {
@@ -297,15 +371,31 @@
             }
         }
 
+        function _appendCommonRecomp(fd) {
+            fd.append('slide_pause', _rcState.pause);
+            if (subWrap && !subWrap.classList.contains('hidden') && subCheck) {
+                fd.append('enable_subtitles', subCheck.checked ? '1' : '0');
+            }
+        }
+
+        generalSubmit?.addEventListener('click', () => {
+            const fd = new FormData();
+            fd.append('session_id', SESSION_ID);
+            fd.append('layout_style', 'general');
+            if (_rcState.videoMode === 'studio') {
+                fd.append('studio_bg', _rcState.studioBg);
+            }
+            _appendCommonRecomp(fd);
+            _doRecompose(fd);
+        });
+
         studioSubmit?.addEventListener('click', () => {
             const fd = new FormData();
             fd.append('session_id', SESSION_ID);
             fd.append('layout_style', 'studio');
             fd.append('height_ratio', _rcState.ratio);
             fd.append('studio_bg', _rcState.studioBg);
-            if (subWrap && !subWrap.classList.contains('hidden') && subCheck) {
-                fd.append('enable_subtitles', subCheck.checked ? '1' : '0');
-            }
+            _appendCommonRecomp(fd);
             _doRecompose(fd);
         });
 
@@ -316,9 +406,7 @@
             fd.append('circle_position', _rcState.pos);
             fd.append('circle_ratio', _rcState.cratio);
             fd.append('circle_bg', _rcState.cbg);
-            if (subWrap && !subWrap.classList.contains('hidden') && subCheck) {
-                fd.append('enable_subtitles', subCheck.checked ? '1' : '0');
-            }
+            _appendCommonRecomp(fd);
             _doRecompose(fd);
         });
     </script>

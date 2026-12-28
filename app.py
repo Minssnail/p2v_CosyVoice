@@ -17,6 +17,9 @@ import db
 # 数字人功能开关（通过环境变量控制）
 DIGITAL_HUMAN_ENABLED = os.environ.get('DIGITAL_HUMAN_ENABLED', '0') == '1'
 
+# 5003 运行时本地/云端语音切换开关（严格隔离：仅 5003 数字人端口且配置了百炼 Key 时启用，5001/5002 恒为 False）
+ALLOW_TTS_PROVIDER_SWITCH = DIGITAL_HUMAN_ENABLED and bool(DASHSCOPE_API_KEY)
+
 # 数字人时长占全片总时长的上限比例。数字人按秒计费（Avatar III ~$0.02/秒、
 # IV ~$0.04/秒），而 PPT 其余页面只是本地渲染、几乎零成本；限制这个比例
 # 可以避免用户一次勾选过多页面导致费用失控。
@@ -161,6 +164,14 @@ def format_video_asset_for_api(item: dict, output_folder: str) -> dict:
     dl_stem = f"{title}_v{version_no}" if (title_count > 1 or version_no > 1) else title
     from urllib.parse import quote
     res = dict(item)
+    raw_gp = res.get("gen_params")
+    if isinstance(raw_gp, str) and raw_gp.strip():
+        try:
+            res["gen_params"] = json.loads(raw_gp)
+        except Exception:
+            res["gen_params"] = {}
+    elif not isinstance(raw_gp, dict):
+        res["gen_params"] = {}
     res["file_exists"] = file_exists
     res["video_url"] = f"/static/outputs/{out_name}" if out_name else ""
     res["preview_url"] = f"/preview/{out_name}" if out_name else ""
@@ -347,6 +358,63 @@ def list_voices():
     return jsonify({"voices": voices})
 
 
+def _register_voice_local(local_id, archived_wav_path, prompt_text):
+    """将音色注册到所有活跃的本地 CosyVoice 实例，返回 (成功数, 总实例数, 错误列表)。"""
+    errors = []
+    live_urls = _get_live_instances()
+    if not live_urls:
+        return 0, 0, ["未发现任何本地 CosyVoice 实例，请确认语音服务已启动"]
+
+    success_count = 0
+    for api_url in live_urls:
+        try:
+            with open(archived_wav_path, 'rb') as f:
+                r = requests.post(
+                    f"{api_url}/api/speakers/register",
+                    data={"speaker_id": local_id, "prompt_text": prompt_text},
+                    files={"prompt_wav": (os.path.basename(archived_wav_path), f, "audio/wav")},
+                    timeout=120
+                )
+                r.raise_for_status()
+            success_count += 1
+            print(f"[OK] [Voice] 成功注册到 {api_url}")
+        except Exception as e:
+            err = f"{api_url} 注册失败"
+            errors.append(err)
+            print(f"[ERROR] [Voice] {err}: {str(e)[:100]}")
+    return success_count, len(live_urls), errors
+
+
+def _register_voice_dashscope(archived_wav_path):
+    """将音色注册到阿里云百炼云端，返回 (dashscope_voice_id 或 None, error_msg 或 None)。"""
+    if not DASHSCOPE_API_KEY:
+        return None, "未配置阿里云百炼 API Key"
+    try:
+        print(f"[DASH_ENROLL] 正在临时上传音频供百炼注册...")
+        temp_url = _upload_temp_audio(archived_wav_path)
+        if not temp_url:
+            return None, "音频上传临时公网空间失败，请检查网络连接"
+
+        print(f"[DASH_ENROLL] 临时音频 URL: {temp_url}")
+        from dashscope.audio.tts_v2 import VoiceEnrollmentService
+        import dashscope
+        dashscope.api_key = DASHSCOPE_API_KEY
+        service = VoiceEnrollmentService()
+
+        model = DASHSCOPE_MODEL or "cosyvoice-v3.5-plus"
+        print(f"[DASH_ENROLL] 开始向阿里云百炼注册音色 ({model})...")
+        created_voice_id = service.create_voice(
+            target_model=model,
+            prefix="p2v",
+            url=temp_url
+        )
+        print(f"[DASH_ENROLL] 阿里云百炼注册成功! Voice ID: {created_voice_id}")
+        return created_voice_id, None
+    except Exception as e:
+        print(f"[DASH_ENROLL] 阿里云百炼注册异常: {e}")
+        return None, f"阿里云百炼音色注册失败: {str(e)}"
+
+
 @app.route('/api/voices/create', methods=['POST'])
 @login_required
 def create_voice():
@@ -396,74 +464,54 @@ def create_voice():
         print(f"[WARN] 归档标准WAV失败: {e}")
 
     dashscope_voice_id = None
-    success_count = 0
+    reg_msg_detail = ""
+    local_ok = False
+    cloud_ok = False
 
-    # 4. 根据当前提供商，执行对应注册逻辑
-    if TTS_PROVIDER == "dashscope":
-        try:
-            print(f"[DASH_ENROLL] 正在临时上传音频供百炼注册...")
-            temp_url = _upload_temp_audio(archived_wav_path)
-            if not temp_url:
-                if os.path.exists(prompt_path): os.remove(prompt_path)
-                if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
-                return jsonify({"error": "音色注册失败：音频上传临时公网空间失败，请检查网络连接"}), 500
-            
-            print(f"[DASH_ENROLL] 临时音频 URL: {temp_url}")
-            
-            from dashscope.audio.tts_v2 import VoiceEnrollmentService
-            import dashscope
-            dashscope.api_key = DASHSCOPE_API_KEY
-            service = VoiceEnrollmentService()
-            
-            model = DASHSCOPE_MODEL or "cosyvoice-v3.5-plus"
-            print(f"[DASH_ENROLL] 开始向阿里云百炼注册音色 ({model})...")
-            
-            created_voice_id = service.create_voice(
-                target_model=model,
-                prefix="p2v",
-                url=temp_url
-            )
-            print(f"[DASH_ENROLL] 阿里云百炼注册成功! Voice ID: {created_voice_id}")
-            
-            dashscope_voice_id = created_voice_id
-            success_count = 1
-            
-        except Exception as e:
+    # 4. 根据开关执行注册逻辑：
+    #    - 5003 (ALLOW_TTS_PROVIDER_SWITCH=True): 并行同时注册至本地 CosyVoice + 云端百炼，支持单端失败容错
+    #    - 5001 / 5002 (ALLOW_TTS_PROVIDER_SWITCH=False): 严格保持原单端注册逻辑
+    if ALLOW_TTS_PROVIDER_SWITCH:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_local = pool.submit(_register_voice_local, local_id, archived_wav_path, prompt_text)
+            fut_cloud = pool.submit(_register_voice_dashscope, archived_wav_path)
+            local_cnt, local_tot, local_errs = fut_local.result()
+            dash_id, cloud_err = fut_cloud.result()
+
+        local_ok = local_cnt > 0
+        cloud_ok = bool(dash_id)
+        dashscope_voice_id = dash_id
+
+        if not local_ok and not cloud_ok:
             if os.path.exists(prompt_path): os.remove(prompt_path)
             if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
-            print(f"[DASH_ENROLL] 阿里云百炼注册异常: {e}")
-            return jsonify({"error": f"阿里云百炼音色注册失败: {str(e)}"}), 500
+            detail = f"本地: {'; '.join(local_errs) or '失败'} | 云端: {cloud_err or '失败'}"
+            return jsonify({"error": f"音色注册失败（本地与云端均未成功）。\n详情: {detail}"}), 500
+
+        if local_ok and cloud_ok:
+            reg_msg_detail = "已同步注册至本地与云端"
+        elif local_ok:
+            reg_msg_detail = "已注册至本地（云端注册暂未成功，切换云端时将自动补同步）"
+            print(f"[WARN] [Voice] 双端注册部分成功（仅本地）: cloud_err={cloud_err}")
+        else:
+            reg_msg_detail = "已注册至云端（本地注册暂未成功，使用本地时将自动补同步）"
+            print(f"[WARN] [Voice] 双端注册部分成功（仅云端）: local_errs={local_errs}")
+    elif TTS_PROVIDER == "dashscope":
+        dash_id, cloud_err = _register_voice_dashscope(archived_wav_path)
+        if not dash_id:
+            if os.path.exists(prompt_path): os.remove(prompt_path)
+            if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
+            return jsonify({"error": f"音色注册失败：{cloud_err}"}), 500
+        dashscope_voice_id = dash_id
+        cloud_ok = True
     else:
-        # 注册到所有本地 CosyVoice 实例
-        errors = []
-        live_urls = _get_live_instances()
-        if not live_urls:
+        local_cnt, local_tot, local_errs = _register_voice_local(local_id, archived_wav_path, prompt_text)
+        if local_cnt == 0:
             if os.path.exists(prompt_path): os.remove(prompt_path)
             if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
-            return jsonify({"error": "音色注册失败：未发现任何 CosyVoice 实例，请确认语音服务已启动"}), 500
-            
-        for api_url in live_urls:
-            try:
-                with open(archived_wav_path, 'rb') as f:
-                    r = requests.post(
-                        f"{api_url}/api/speakers/register",
-                        data={"speaker_id": local_id, "prompt_text": prompt_text},
-                        files={"prompt_wav": (os.path.basename(archived_wav_path), f, "audio/wav")},
-                        timeout=120
-                    )
-                    r.raise_for_status()
-                success_count += 1
-                print(f"[OK] [Voice] 成功注册到 {api_url}")
-            except Exception as e:
-                err = f"{api_url} 注册失败"
-                errors.append(err)
-                print(f"[ERROR] [Voice] {err}: {str(e)[:100]}")
-
-        if success_count == 0:
-            if os.path.exists(prompt_path): os.remove(prompt_path)
-            if os.path.exists(archived_wav_path): os.remove(archived_wav_path)
-            error_msg = f"音色注册失败，语音服务不可用。\n详情: {'; '.join(errors)}"
-            return jsonify({"error": error_msg}), 500
+            return jsonify({"error": f"音色注册失败，语音服务不可用。\n详情: {'; '.join(local_errs)}"}), 500
+        local_ok = True
 
     # 清理临时转换文件
     if prompt_path != temp_path and os.path.exists(prompt_path):
@@ -472,8 +520,9 @@ def create_voice():
     # 5. 写入数据库映射记录
     try:
         voice = db.add_voice(user_id, voice_name, cosyvoice_speaker_id=local_id, prompt_text=prompt_text, dashscope_voice_id=dashscope_voice_id)
-        print(f"[OK] [Voice] 用户 {user_id} 创建音色: {voice_name} -> {local_id} (已关联云端: {dashscope_voice_id is not None})")
-        return jsonify({"message": f"音色「{voice_name}」创建成功", "voice": voice})
+        print(f"[OK] [Voice] 用户 {user_id} 创建音色: {voice_name} -> {local_id} (本地: {local_ok}, 云端: {cloud_ok})")
+        msg = f"音色「{voice_name}」创建成功（{reg_msg_detail}）" if reg_msg_detail else f"音色「{voice_name}」创建成功"
+        return jsonify({"message": msg, "voice": voice, "local_ok": local_ok, "cloud_ok": cloud_ok})
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -850,6 +899,23 @@ def index():
                 tts_style = 'default'
             tts_style_custom = (request.form.get('tts_style_custom', '') or '').strip()[:80]
 
+            # 换页停顿时长（0.0 ~ 3.0 秒，默认 0.8s）
+            try:
+                slide_pause = float(request.form.get('slide_pause', '0.8') or 0.0)
+            except (TypeError, ValueError):
+                slide_pause = 0.8
+            slide_pause = round(max(0.0, min(3.0, slide_pause)), 2)
+
+            # 5003 运行时本地/云端语音切换（5001/5002 忽略该字段，恒走全局 TTS_PROVIDER）
+            req_tts_provider = None
+            if ALLOW_TTS_PROVIDER_SWITCH:
+                p_raw = (request.form.get('tts_provider', 'cosyvoice') or 'cosyvoice').strip().lower()
+                req_tts_provider = p_raw if p_raw in ('cosyvoice', 'dashscope') else 'cosyvoice'
+                if req_tts_provider == 'dashscope' and selected_voice == 'zero_shot':
+                    if os.path.exists(upload_path):
+                        os.remove(upload_path)
+                    return jsonify({"error": "云端百炼模式暂不支持临时克隆，请直接使用「我的音色」或点击「创建新音色」"}), 400
+
             # 数字人相关参数提取（仅在功能启用时）
             dh_extra_kwargs = {}
             if DIGITAL_HUMAN_ENABLED:
@@ -1031,13 +1097,69 @@ def index():
             output_video_name = f"{session_id}_output.mp4"
             output_video_path = os.path.join(OUTPUT_FOLDER, output_video_name)
 
-            # 记录视频资产（仅记录新生成任务，不提供删除）
+            # 记录视频资产（含完整生成参数快照，方便在「我的视频」中区分不同版本）
             slide_count = 0
             try:
                 from pptx import Presentation
                 slide_count = len(Presentation(upload_path).slides)
             except Exception:
                 pass
+
+            eff_tts_prov = 'edge' if (isinstance(selected_voice, str) and 'Neural' in selected_voice) else (req_tts_provider or TTS_PROVIDER)
+            style_label = tts_style_custom if tts_style_custom else TTS_STYLE_PRESETS.get(tts_style, {}).get('label', '默认自然')
+            gen_params = {
+                'voice_name': voice_label,
+                'tts_provider': eff_tts_prov,
+                'tts_speed': tts_speed,
+                'tts_style': style_label,
+                'slide_pause': slide_pause,
+                'enable_subtitles': bool(enable_subtitles),
+                'video_mode': video_mode,
+            }
+            if video_mode == 'studio':
+                gen_params['studio_bg'] = STUDIO_BG_PRESETS.get(studio_bg, {}).get('label', studio_bg)
+            elif video_mode == 'presenter' and dh_extra_kwargs:
+                pl = dh_extra_kwargs.get('pip_layout') or {}
+                l_style = pl.get('style', 'studio')
+                gen_params['dh_layout_style'] = l_style
+                if l_style == 'studio':
+                    gen_params['studio_bg'] = STUDIO_BG_PRESETS.get(studio_bg, {}).get('label', studio_bg)
+                    r_val = pl.get('height_ratio') or 0.6667
+                    r_map = {67: '2/3', 50: '1/2', 33: '1/3'}
+                    gen_params['dh_height_ratio'] = r_map.get(int(round(float(r_val) * 100)), f"{int(round(float(r_val)*100))}%")
+                else:
+                    from digital_human import CIRCLE_POSITIONS, CIRCLE_BG_PRESETS
+                    c_pos_k = pl.get('circle_position', 'bottom_right')
+                    c_bg_k = pl.get('circle_bg', 'soft_blue')
+                    c_r = float(pl.get('circle_ratio') or 0.24)
+                    c_size_lbl = '大' if c_r >= 0.26 else ('小' if c_r <= 0.21 else '中')
+                    gen_params['dh_circle_position'] = CIRCLE_POSITIONS.get(c_pos_k, c_pos_k)
+                    gen_params['dh_circle_bg'] = CIRCLE_BG_PRESETS.get(c_bg_k, {}).get('label', c_bg_k)
+                    gen_params['dh_circle_ratio'] = c_size_lbl
+                if dh_extra_kwargs.get('dh_pages'):
+                    gen_params['dh_pages'] = dh_extra_kwargs['dh_pages']
+                if dh_extra_kwargs.get('dh_engine'):
+                    try:
+                        from heygen.pose_map import ENGINES as _ENG_MAP
+                        gen_params['dh_engine'] = _ENG_MAP.get(dh_extra_kwargs['dh_engine'], {}).get('label', dh_extra_kwargs['dh_engine'])
+                    except Exception:
+                        gen_params['dh_engine'] = dh_extra_kwargs['dh_engine']
+                if request.form.get('dh_pose', '').strip():
+                    try:
+                        from digital_human import POSE_PRESETS as _P_MAP
+                        pk = request.form.get('dh_pose', '').strip()
+                        gen_params['dh_pose'] = _P_MAP.get(pk, {}).get('desc', pk)
+                    except Exception:
+                        pass
+                try:
+                    dh_id_str = request.form.get('digital_human_id', '').strip()
+                    if dh_id_str:
+                        dh_rec = db.get_digital_human(int(dh_id_str), user_id)
+                        if dh_rec and dh_rec.get('name'):
+                            gen_params['dh_name'] = dh_rec['name']
+                except Exception:
+                    pass
+
             try:
                 db.create_video_asset(
                     user_id=user_id,
@@ -1049,18 +1171,21 @@ def index():
                     voice_name=voice_label,
                     slide_count=slide_count,
                     status='processing',
+                    gen_params=gen_params,
                 )
             except Exception as e:
                 print(f"[WARN] 写入视频资产记录失败 ({session_id}): {e}")
 
-            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 模式: {video_mode} | 背景: {studio_bg} | 硬字幕: {enable_subtitles} | 语速: {tts_speed}x | 语气: {tts_style_custom or tts_style}")
+            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 语音引擎: {req_tts_provider or TTS_PROVIDER} | 模式: {video_mode} | 背景: {studio_bg} | 硬字幕: {enable_subtitles} | 语速: {tts_speed}x | 语气: {tts_style_custom or tts_style} | 换页停顿: {slide_pause}s")
 
             def _run_task():
                 success = run_generation(upload_path, output_video_path, session_id, voice_config,
                                          video_mode=video_mode, studio_bg=studio_bg,
                                          enable_subtitles=enable_subtitles,
                                          tts_speed=tts_speed, tts_style=tts_style,
-                                         tts_style_custom=tts_style_custom, **dh_extra_kwargs)
+                                         tts_style_custom=tts_style_custom,
+                                         slide_pause=slide_pause,
+                                         tts_provider=req_tts_provider, **dh_extra_kwargs)
                 _tasks[session_id]["success"] = success
                 try:
                     if success and os.path.isfile(output_video_path):
@@ -1107,6 +1232,9 @@ def index():
                            dh_default_engine=dh_default_engine,
                            studio_bg_presets=STUDIO_BG_PRESETS,
                            tts_style_presets=TTS_STYLE_PRESETS,
+                           allow_tts_switch=ALLOW_TTS_PROVIDER_SWITCH,
+                           default_tts_provider='cosyvoice',
+                           dashscope_model=DASHSCOPE_MODEL,
                            digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 
@@ -1195,7 +1323,7 @@ def api_recompose():
     from ppt2video_engine import recompose_with_layout, STUDIO_BG_PRESETS
 
     layout_style = (request.form.get('layout_style') or 'studio').strip()
-    if layout_style not in ('studio', 'circle'):
+    if layout_style not in ('studio', 'circle', 'general'):
         return jsonify({'error': '非法的 layout_style'}), 400
 
     # 硬字幕选项：前端显式传参则按传参切换，未传时保持原任务设置
@@ -1205,8 +1333,30 @@ def api_recompose():
     else:
         enable_subtitles = sub_raw.strip().lower() in ('1', 'true', 'on', 'yes')
 
+    # 换页停顿选项：前端显式传参则覆盖，未传时保持原任务设置
+    pause_raw = request.form.get('slide_pause')
+    if pause_raw is None or pause_raw == '':
+        slide_pause = None
+    else:
+        try:
+            slide_pause = round(max(0.0, min(3.0, float(pause_raw))), 2)
+        except (TypeError, ValueError):
+            slide_pause = None
+
     studio_bg = None
-    if layout_style == 'circle':
+    layout = None
+    if layout_style == 'general':
+        bg_in = (request.form.get('studio_bg') or '').strip()
+        if bg_in in STUDIO_BG_PRESETS:
+            studio_bg = bg_in
+        parts = []
+        if studio_bg:
+            parts.append(STUDIO_BG_PRESETS[studio_bg]['label'])
+        if slide_pause is not None:
+            parts.append(f"停顿{slide_pause:g}s")
+        title_suffix = "·".join(parts) if parts else "重合成"
+        log_desc = f"style=general, studio_bg={studio_bg}, pause={slide_pause}"
+    elif layout_style == 'circle':
         c_pos = (request.form.get('circle_position') or 'bottom_right').strip()
         if c_pos not in CIRCLE_POSITIONS:
             c_pos = 'bottom_right'
@@ -1226,7 +1376,7 @@ def api_recompose():
             'circle_ratio': c_ratio,
         }
         title_suffix = f"圆形·{CIRCLE_POSITIONS[c_pos]}·{CIRCLE_BG_PRESETS[c_bg]['label']}"
-        log_desc = f"style=circle, pos={c_pos}, bg={c_bg}, cr={c_ratio}"
+        log_desc = f"style=circle, pos={c_pos}, bg={c_bg}, cr={c_ratio}, pause={slide_pause}"
     else:
         try:
             ratio = float(request.form.get('height_ratio', ''))
@@ -1243,7 +1393,7 @@ def api_recompose():
         r_label = ratio_map.get(pct, f'{pct}%')
         bg_label = STUDIO_BG_PRESETS[studio_bg]['label']
         title_suffix = f"数字人 {r_label}·{bg_label}" if studio_bg != 'tech' else f"数字人 {r_label}"
-        log_desc = f"style=studio, ratio={ratio}, studio_bg={studio_bg}"
+        log_desc = f"style=studio, ratio={ratio}, studio_bg={studio_bg}, pause={slide_pause}"
 
     if enable_subtitles:
         title_suffix = f"{title_suffix}·硬字幕"
@@ -1253,18 +1403,46 @@ def api_recompose():
 
     try:
         out_name = recompose_with_layout(session_id, layout, studio_bg=studio_bg,
-                                         enable_subtitles=enable_subtitles)
+                                         enable_subtitles=enable_subtitles,
+                                         slide_pause=slide_pause)
     except FileNotFoundError as e:
         return jsonify({'error': str(e), 'code': 'assets_unavailable'}), 404
     except Exception as e:
         print(f"[ERROR] 重合成失败: {e}")
         return jsonify({'error': f'重合成失败: {e}'}), 500
 
-    # 将重合成的新成片也登记为用户的视频资产
+    # 将重合成的新成片也登记为用户的视频资产（继承原参数并覆写变更项）
     try:
         user_id = session['user_id']
         orig = db.get_video_asset_by_session(session_id, user_id=user_id)
         base_title = (orig.get('title') if orig else session_id)
+        orig_mode = (orig.get('video_mode') if orig else ('presenter' if layout_style != 'general' else 'default'))
+        recomp_params = {}
+        if orig and orig.get('gen_params'):
+            try:
+                recomp_params = json.loads(orig['gen_params']) if isinstance(orig['gen_params'], str) else dict(orig['gen_params'])
+            except Exception:
+                recomp_params = {}
+        if slide_pause is not None:
+            recomp_params['slide_pause'] = slide_pause
+        if enable_subtitles is not None:
+            recomp_params['enable_subtitles'] = bool(enable_subtitles)
+        if studio_bg:
+            recomp_params['studio_bg'] = STUDIO_BG_PRESETS[studio_bg]['label']
+        if layout_style == 'circle':
+            recomp_params['dh_layout_style'] = 'circle'
+            recomp_params.pop('studio_bg', None)
+            recomp_params.pop('dh_height_ratio', None)
+            recomp_params['dh_circle_position'] = CIRCLE_POSITIONS[c_pos]
+            recomp_params['dh_circle_bg'] = CIRCLE_BG_PRESETS[c_bg]['label']
+            recomp_params['dh_circle_ratio'] = '大' if c_ratio >= 0.26 else ('小' if c_ratio <= 0.21 else '中')
+        elif layout_style == 'studio':
+            recomp_params['dh_layout_style'] = 'studio'
+            recomp_params.pop('dh_circle_position', None)
+            recomp_params.pop('dh_circle_bg', None)
+            recomp_params.pop('dh_circle_ratio', None)
+            recomp_params['dh_height_ratio'] = r_label
+
         recomp_sid = os.path.splitext(out_name)[0]
         out_abs = os.path.join(OUTPUT_FOLDER, out_name)
         meta = extract_video_meta_and_thumb(out_abs, OUTPUT_FOLDER, recomp_sid)
@@ -1274,7 +1452,7 @@ def api_recompose():
             title=f"{base_title} ({title_suffix})",
             source_filename=(orig.get('source_filename') if orig else ''),
             output_filename=out_name,
-            video_mode='presenter',
+            video_mode=orig_mode,
             voice_name=(orig.get('voice_name') if orig else ''),
             slide_count=(orig.get('slide_count') if orig else 0),
             status='completed',
@@ -1282,6 +1460,7 @@ def api_recompose():
             duration=meta["duration"],
             file_size=meta["file_size"],
             thumbnail_path=meta["thumbnail_path"],
+            gen_params=recomp_params,
         )
     except Exception as e:
         print(f"[WARN] 记录重合成视频资产失败 ({session_id}): {e}")
@@ -1307,12 +1486,15 @@ def api_recompose_available(session_id):
         pl = m.get('pip_layout') or {}
         has_notes = any(bool(p.get('notes_display')) for p in m.get('pages', []))
         return jsonify({
-            'available': bool(dh_pages),
+            'available': bool(m.get('pages')),
+            'has_dh': bool(dh_pages),
+            'video_mode': m.get('video_mode', 'studio'),
             'dh_pages': dh_pages,
             'current_style': pl.get('style', 'studio'),
             'current_ratio': pl.get('height_ratio'),
             'current_studio_bg': m.get('studio_bg', 'tech'),
             'current_enable_subtitles': bool(m.get('enable_subtitles', False)),
+            'current_slide_pause': float(m.get('slide_pause', 0.8) if m.get('slide_pause') is not None else 0.8),
             'has_subtitle_notes': has_notes,
             'current_circle_position': pl.get('circle_position', 'bottom_right'),
             'current_circle_bg': pl.get('circle_bg', 'soft_blue'),

@@ -58,15 +58,16 @@ def split_subtitle_lines(text: str, max_chars: int = 24) -> List[str]:
     """将一段讲稿按标点自然切分为适合屏幕底部展示的字幕行。"""
     if not text:
         return []
-    # 清理多余空白，保留单个空格（如英文词间）
+    # 清理多余空白与句末后紧跟的多余逗号（如 "。，"），保留单个空格（如英文词间）
     cleaned = re.sub(r"[\r\n]+", "，", text).strip()
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
-    cleaned = re.sub(r"，{2,}", "，", cleaned).strip("，, ")
+    cleaned = re.sub(r"([。！？；.!?;])[，,]+", r"\1", cleaned)
+    cleaned = re.sub(r"[，,]{2,}", "，", cleaned).strip("，, ")
     if not cleaned:
         return []
 
-    # 1. 先按句末与子句标点切分成自然短语（标点保留在句尾或去掉句尾逗号）
-    raw_clauses = re.split(r"(?<=[。！？；，、：.!?;,:])", cleaned)
+    # 1. 先按句末与子句标点切分成自然短语（避免在邮箱/域名/小数点如 qq.com、3.5 的点号处切开）
+    raw_clauses = re.split(r"(?<=[。！？；，、：!?;,:])|(?<=\.)(?![A-Za-z0-9.])", cleaned)
     clauses = [c.strip() for c in raw_clauses if c and c.strip()]
 
     # 2. 将过长的单句按 max_chars 软拆，将过短的相邻子句合并

@@ -73,6 +73,7 @@ def init_db():
             status TEXT DEFAULT 'processing',
             error_msg TEXT DEFAULT '',
             parent_session_id TEXT DEFAULT '',
+            gen_params TEXT DEFAULT '{}',
             created_at REAL DEFAULT (strftime('%s','now')),
             completed_at REAL DEFAULT 0,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -91,6 +92,14 @@ def init_db():
         print("[DB] 成功为 user_voices 表新增 dashscope_voice_id 列")
     except sqlite3.OperationalError:
         # 列已经存在
+        pass
+
+    # 动态为 video_assets 新增 gen_params JSON 参数记录列
+    try:
+        conn.execute("ALTER TABLE video_assets ADD COLUMN gen_params TEXT DEFAULT '{}'")
+        conn.commit()
+        print("[DB] 成功为 video_assets 表新增 gen_params 列")
+    except sqlite3.OperationalError:
         pass
     
     conn.close()
@@ -490,11 +499,19 @@ def create_video_asset(user_id: int, session_id: str, title: str,
                        slide_count: int = 0, status: str = "processing",
                        parent_session_id: str = "",
                        duration: float = 0.0, file_size: int = 0,
-                       thumbnail_path: str = "") -> dict:
+                       thumbnail_path: str = "",
+                       gen_params: dict | str | None = None) -> dict:
     """创建视频资产记录；同一用户重复制作同名 PPT 时自动递增 version_no。"""
+    import json as _json
     clean_title = (title or "").strip() or session_id
     now = time.time()
     completed_at = now if status == "completed" else 0.0
+    if isinstance(gen_params, dict):
+        params_json = _json.dumps(gen_params, ensure_ascii=False)
+    elif isinstance(gen_params, str) and gen_params.strip():
+        params_json = gen_params
+    else:
+        params_json = "{}"
     conn = _get_conn()
     try:
         row = conn.execute(
@@ -506,12 +523,12 @@ def create_video_asset(user_id: int, session_id: str, title: str,
             """INSERT INTO video_assets
                (user_id, session_id, title, version_no, source_filename, output_filename,
                 thumbnail_path, video_mode, voice_name, slide_count, duration, file_size,
-                status, parent_session_id, created_at, completed_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                status, parent_session_id, gen_params, created_at, completed_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (user_id, session_id, clean_title, version_no, source_filename, output_filename,
              thumbnail_path, video_mode, voice_name, int(slide_count or 0),
              float(duration or 0.0), int(file_size or 0),
-             status, parent_session_id, now, completed_at)
+             status, parent_session_id, params_json, now, completed_at)
         )
         conn.commit()
         created = conn.execute("SELECT * FROM video_assets WHERE id=?", (cur.lastrowid,)).fetchone()
