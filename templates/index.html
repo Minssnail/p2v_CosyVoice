@@ -187,8 +187,21 @@
                     </label>
                 </div>
 
-                <!-- 🆕 语速与语气风格调节 -->
-                <div class="mt-4 p-4 rounded-xl bg-gray-50 border border-gray-200 space-y-4">
+                <!-- 🆕 详细设置折叠栏：语速、语气风格、换页停顿（默认折叠，展开可微调） -->
+                <details id="voice-advanced-details" class="mt-4 rounded-xl bg-gray-50 border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer select-none list-none hover:bg-gray-100/70 rounded-xl transition">
+                        <div class="flex items-center gap-2 min-w-0">
+                            <span class="text-sm font-semibold text-gray-700">⚙️ 详细设置</span>
+                            <span class="text-xs text-gray-400 hidden sm:inline">语速、语气风格、换页停顿</span>
+                        </div>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="voice-advanced-summary" class="text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">1.00x · 默认自然 · 0.8s 停顿</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                            </svg>
+                        </div>
+                    </summary>
+                    <div class="px-4 pb-4 pt-2 border-t border-gray-200 space-y-4">
                     <!-- 语速 -->
                     <div>
                         <div class="flex items-center justify-between mb-2">
@@ -249,7 +262,7 @@
                     <div class="pt-3 border-t border-gray-200">
                         <div class="flex items-center justify-between mb-2">
                             <label class="text-sm font-semibold text-gray-700">换页停顿</label>
-                            <span class="text-[11px] text-gray-400">每页讲完后停留时长，换页更从容（不增加数字人费用）</span>
+                            <span class="text-[11px] text-gray-400">每页讲完后停留时长，换页更从容</span>
                         </div>
                         <div class="grid grid-cols-5 gap-2">
                             {% set pause_opts = [
@@ -272,7 +285,8 @@
                             {% endfor %}
                         </div>
                     </div>
-                </div>
+                    </div>
+                </details>
 
                 <script>
                     (function () {
@@ -289,6 +303,24 @@
                             if (v <= 1.15) return '轻快';
                             return '较快';
                         }
+                        function syncAdvancedSummary() {
+                            const sumEl = document.getElementById('voice-advanced-summary');
+                            if (!sumEl) return;
+                            const spd = Number(slider ? slider.value : 1.0).toFixed(2);
+                            const customStyle = (document.querySelector('input[name="tts_style_custom"]')?.value || '').trim();
+                            let styleLabel = '默认自然';
+                            if (customStyle) {
+                                styleLabel = customStyle.length > 8 ? (customStyle.slice(0, 8) + '…') : customStyle;
+                            } else {
+                                const stRadio = document.querySelector('input[name="tts_style"]:checked');
+                                const stCard = stRadio?.closest('label')?.querySelector('.text-xs.font-bold');
+                                if (stCard) styleLabel = stCard.textContent.trim();
+                            }
+                            const pRadio = document.querySelector('input[name="slide_pause"]:checked');
+                            const pVal = pRadio ? pRadio.value : '0.8';
+                            const pTxt = pVal === '0' ? '无停顿' : `${pVal}s 停顿`;
+                            sumEl.textContent = `${spd}x · ${styleLabel} · ${pTxt}`;
+                        }
                         function syncSpeed(val) {
                             const num = Number(val) || 1.0;
                             if (slider) slider.value = num.toFixed(2);
@@ -297,9 +329,14 @@
                                 const match = Math.abs(Number(b.dataset.speed) - num) < 0.005;
                                 b.className = match ? ACTIVE : IDLE;
                             });
+                            syncAdvancedSummary();
                         }
                         btns.forEach(b => b.addEventListener('click', () => syncSpeed(b.dataset.speed)));
                         slider?.addEventListener('input', () => syncSpeed(slider.value));
+                        document.querySelectorAll('input[name="tts_style"], input[name="slide_pause"]').forEach(el => {
+                            el.addEventListener('change', syncAdvancedSummary);
+                        });
+                        document.querySelector('input[name="tts_style_custom"]')?.addEventListener('input', syncAdvancedSummary);
                         syncSpeed(slider ? slider.value : 1.0);
 
                         // 5003 本地/云端语音切换联动：云端模式自动隐藏「临时克隆」
@@ -344,8 +381,8 @@
                 </div>
             </div>
 
-            <!-- 🆕 自动配硬字幕开关（所有视频模式通用，位于第 2 部分下方、第 3 部分上方） -->
-            <div class="mb-8">
+            <!-- 🆕 自动配硬字幕 + 先审听语音开关（所有视频模式通用，位于第 2 部分下方、第 3 部分上方） -->
+            <div class="mb-8 space-y-3">
                 <label class="flex items-center justify-between gap-4 p-4 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-300 cursor-pointer transition-all shadow-sm has-[:checked]:border-blue-500 has-[:checked]:bg-blue-50">
                     <div class="flex items-center gap-3">
                         <div class="w-10 h-10 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center text-lg shrink-0">
@@ -359,6 +396,26 @@
                     <div class="relative inline-flex items-center shrink-0">
                         <input type="checkbox" name="enable_subtitles" value="1" class="sr-only peer">
                         <div class="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:bg-blue-600
+                                    after:content-[''] after:absolute after:top-[2px] after:left-[2px]
+                                    after:bg-white after:border after:border-gray-300 after:rounded-full
+                                    after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
+                    </div>
+                </label>
+
+                <!-- 🆕 语音先审听开关（紧贴自动配硬字幕下方；数字人模式默认开启，普通/演播室默认关闭） -->
+                <label class="flex items-center justify-between gap-4 p-4 rounded-xl border-2 border-gray-200 bg-white hover:border-emerald-300 cursor-pointer transition-all shadow-sm has-[:checked]:border-emerald-500 has-[:checked]:bg-emerald-50">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center text-lg shrink-0">
+                            🎧
+                        </div>
+                        <div>
+                            <div class="text-sm font-bold text-gray-800">先审听语音（AI 自动初审 + 人工复听），确认后再生成视频</div>
+                            <div class="text-xs text-gray-500 mt-0.5">{% if digital_human_enabled %}语音由 AI 检出异常，支持单段微调重跑，确认无误后再生成数字人与成片{% else %}语音由 AI 检出异常，支持单段微调重跑，确认无误后再成片{% endif %}</div>
+                        </div>
+                    </div>
+                    <div class="relative inline-flex items-center shrink-0">
+                        <input type="checkbox" id="review-audio-first" name="review_audio_first" value="1" class="sr-only peer">
+                        <div class="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:bg-emerald-600
                                     after:content-[''] after:absolute after:top-[2px] after:left-[2px]
                                     after:bg-white after:border after:border-gray-300 after:rounded-full
                                     after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
@@ -747,28 +804,6 @@
             </div>
             {% endif %}
 
-            <!-- 🆕 语音先审听开关（所有模式均支持；数字人模式默认开启，普通/演播室默认关闭） -->
-            <div class="mb-6">
-                <label class="flex items-center justify-between gap-4 p-4 rounded-xl border-2 border-gray-200 bg-white hover:border-emerald-300 cursor-pointer transition-all shadow-sm has-[:checked]:border-emerald-500 has-[:checked]:bg-emerald-50">
-                    <div class="flex items-center gap-3">
-                        <div class="w-10 h-10 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center text-lg shrink-0">
-                            🎧
-                        </div>
-                        <div>
-                            <div class="text-sm font-bold text-gray-800">先审听语音（AI 自动初审 + 人工复听），确认后再生成视频</div>
-                            <div class="text-xs text-gray-500 mt-0.5">先合成语音并由 AI 检出疑似错读/断句异常，支持单页微调重跑，确认无误后再生成数字人与成片</div>
-                        </div>
-                    </div>
-                    <div class="relative inline-flex items-center shrink-0">
-                        <input type="checkbox" id="review-audio-first" name="review_audio_first" value="1" class="sr-only peer">
-                        <div class="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:bg-emerald-600
-                                    after:content-[''] after:absolute after:top-[2px] after:left-[2px]
-                                    after:bg-white after:border after:border-gray-300 after:rounded-full
-                                    after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
-                    </div>
-                </label>
-            </div>
-
             <!-- 提交按钮 -->
             <button id="submit-btn" type="submit" class="w-full text-white bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 focus:ring-4 focus:ring-blue-300 font-bold rounded-xl text-lg px-5 py-4 text-center flex justify-center items-center shadow-lg transform transition hover:-translate-y-0.5">
                 <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
@@ -792,7 +827,7 @@
                     <svg id="progress-icon-error" class="w-8 h-8 hidden text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
                 </div>
                 <h2 id="progress-title" class="text-2xl font-bold text-gray-900">正在生成视频</h2>
-                <p id="progress-subtitle" class="text-xs text-gray-400 mt-1.5 hidden">暂不生成数字人与成片，完成后自动进入审听工作台</p>
+                <p id="progress-subtitle" class="text-xs text-gray-400 mt-1.5 hidden">{% if digital_human_enabled %}暂不生成数字人与成片{% else %}暂不合成最终成片{% endif %}，完成后自动进入审听工作台</p>
             </div>
 
             <!-- 阶段指示器（先审听语音 3 阶段） -->
