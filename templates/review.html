@@ -117,6 +117,13 @@
                         <audio id="audio-{{ s.page_num }}" controls preload="none" class="w-full h-10"
                                src="/static/review/{{ session_id }}/audio/{{ s.page_num }}.wav"></audio>
 
+                        <!-- 单页数字人音频超 4 分钟预警（> 240s） -->
+                        <div id="long-warn-{{ s.page_num }}"
+                             class="{% if not (s.is_dh and (s.duration or 0) > 240) %}hidden {% endif %}px-3 py-2 rounded-xl bg-orange-50 border border-orange-200 text-xs text-orange-800 flex items-center gap-2">
+                            <span>⏱️</span>
+                            <span>本页数字人音频时长 <b id="long-warn-sec-{{ s.page_num }}">{{ '%.0f'|format(s.duration or 0) }}</b> 秒（已超过 4 分钟），云端渲染耗时较长且存在超时风险，建议精简讲稿或拆分页面。</span>
+                        </div>
+
                         <!-- AI 检出问题详情（两级提醒：confirmed 红标必看 / subtle 灰蓝轻微含糊） -->
                         <div id="issues-box-{{ s.page_num }}" class="{% if not (s.audit or {}).get('issues') %}hidden{% endif %} p-3 rounded-xl {% if st == 'error' %}bg-amber-50/80 border border-amber-200{% else %}bg-slate-50/90 border border-slate-200{% endif %} space-y-2 text-xs">
                             {% for iss in (s.audit or {}).get('issues', []) %}
@@ -213,6 +220,7 @@
                 <span class="px-2 py-0.5 rounded-full bg-orange-50 text-orange-700 border border-orange-200 font-semibold">
                     精确预计 $<span id="sum-usd">{{ '%.2f'|format(dh_summary.est_usd) }}</span>（约 ¥<span id="sum-rmb">{{ '%.1f'|format(dh_summary.est_rmb) }}</span>）
                 </span>
+                <span id="sum-long-dh-warn" class="hidden px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 font-semibold"></span>
                 {% endif %}
             </div>
             <button type="button" id="confirm-btn" onclick="confirmAndGenerate()"
@@ -259,6 +267,17 @@
             if (uEl) {
                 uEl.textContent = `⚪ 待人工听 ${unCnt}`;
                 uEl.classList.toggle('hidden', unCnt === 0);
+            }
+            const longWarnEl = document.getElementById('sum-long-dh-warn');
+            if (longWarnEl) {
+                let longCnt = 0;
+                document.querySelectorAll('.slide-card[data-dh="1"]').forEach(card => {
+                    const p = card.dataset.page;
+                    const wBox = document.getElementById(`long-warn-${p}`);
+                    if (wBox && !wBox.classList.contains('hidden')) longCnt++;
+                });
+                longWarnEl.textContent = `⏱️ 有 ${longCnt} 页数字人超 4 分钟`;
+                longWarnEl.classList.toggle('hidden', longCnt === 0);
             }
         }
         updateSummaryStats();
@@ -341,7 +360,15 @@
             audio.src = data.audio_url;
             audio.load();
             const s = data.slide;
-            document.getElementById(`dur-badge-${pageNum}`).textContent = `${Number(s.duration || 0).toFixed(1)}s`;
+            const durNum = Number(s.duration || 0);
+            document.getElementById(`dur-badge-${pageNum}`).textContent = `${durNum.toFixed(1)}s`;
+            const longBox = document.getElementById(`long-warn-${pageNum}`);
+            const longSec = document.getElementById(`long-warn-sec-${pageNum}`);
+            if (longBox) {
+                const isLongDh = !!s.is_dh && durNum > 240;
+                longBox.classList.toggle('hidden', !isLongDh);
+                if (longSec) longSec.textContent = String(Math.round(durNum));
+            }
             const ta = document.getElementById(`tts-text-${pageNum}`);
             if (ta && s.notes_tts) ta.value = s.notes_tts;
 

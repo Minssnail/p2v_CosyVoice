@@ -77,7 +77,7 @@ _MIDDLE_POSES = ["presenting", "explaining", "thinking", "pointing"]
 # 默认姿态。集中定义，避免"neutral"字面量散落各处导致改默认值时漏改
 # （曾散落在函数默认参数、未知姿态回退、批量分配等 5 处）。
 # 需与前端姿态卡片的默认选中项、heygen/pose_map.DEFAULT_POSE 保持一致。
-DEFAULT_POSE = "presenting"
+DEFAULT_POSE = "explaining"
 
 
 def _service_url(path: str) -> str:

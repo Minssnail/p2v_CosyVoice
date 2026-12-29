@@ -74,7 +74,7 @@ _MOTION_CAPABLE = {"avatar_iv", "heygen-avatar-6-turbo"}
 _V6_MOTION_ENGINES = {"heygen-avatar-6-turbo", "heygen-avatar-6"}
 
 # 默认姿态，需与前端姿态卡片默认选中项、digital_human.DEFAULT_POSE 一致
-DEFAULT_POSE = "presenting"
+DEFAULT_POSE = "explaining"
 
 
 # ─── 数字人模型（引擎）清单 ─────────────────────────────────

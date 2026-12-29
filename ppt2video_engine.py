@@ -1511,6 +1511,131 @@ async def render_slide_video(img_path, audio_path, output_video_path, video_mode
         return None
 
 # --- 主任务 (带进度回调) ---
+def _run_dh_pages_concurrent(
+    session_id: str,
+    dh_audio_files: dict,
+    digital_human_photo: str,
+    temp_dir: str,
+    pose_assignments: dict | None = None,
+    dh_engine: str | None = None,
+    dh_expressiveness: str | None = None,
+    max_workers: int | None = None,
+) -> dict:
+    """
+    并发生成数字人视频（HeyGen 云端引擎默认 3 路并发；本地 GPU 引擎自动回退 1 路串行），
+    并内置每页独立子目录隔离、线程安全进度上报与失败页云端台账自动回收。
+    """
+    import concurrent.futures
+    import threading
+    from digital_human import (
+        ECHOMIMIC_ENGINE,
+        auto_assign_poses,
+        generate_matted_video,
+        recover_pending,
+    )
+
+    if not dh_audio_files:
+        return {}
+
+    if not pose_assignments:
+        pose_assignments = auto_assign_poses(list(dh_audio_files.keys()))
+
+    if max_workers is None:
+        if ECHOMIMIC_ENGINE == "heygen":
+            try:
+                from config_local import HEYGEN_CONFIG
+                max_workers = int((HEYGEN_CONFIG or {}).get("max_concurrent", 3))
+            except Exception:
+                max_workers = 3
+            max_workers = max(1, min(5, max_workers))
+        else:
+            max_workers = 1
+
+    dh_output_dir = os.path.join(temp_dir, "digital_human")
+    os.makedirs(dh_output_dir, exist_ok=True)
+    dh_purpose_prefix = f"ppt2video:{session_id}:"
+    dh_total = len(dh_audio_files)
+    workers = min(max_workers, dh_total)
+    mode_tag = f"（{workers}路并发）" if workers > 1 else ""
+
+    # 单页音频超 4 分钟日志提醒（不阻断，方便排查长音频超时）
+    for page_num, audio_path in dh_audio_files.items():
+        dur = get_audio_duration(audio_path)
+        if dur > 240.0:
+            print(f"[WARN] 第{page_num}页数字人音频长达 {dur:.1f}s（超过 4 分钟），云端渲染耗时较长")
+
+    update_progress(session_id, "dh_generate", 0, dh_total, f"正在生成数字人视频{mode_tag}...")
+
+    dh_results = {}
+    dh_done = 0
+    progress_lock = threading.Lock()
+
+    def _gen_one(page_num: int, audio_path: str):
+        nonlocal dh_done
+        page_idx = int(page_num) - 1
+        pose = (pose_assignments or {}).get(page_num) or (pose_assignments or {}).get(str(page_num)) or "neutral"
+        page_output_dir = os.path.join(dh_output_dir, f"page_{page_num}")
+        os.makedirs(page_output_dir, exist_ok=True)
+        res = None
+        try:
+            res = generate_matted_video(
+                photo_path=digital_human_photo,
+                audio_path=audio_path,
+                output_dir=page_output_dir,
+                pose=pose,
+                purpose=f"{dh_purpose_prefix}page_{page_num}",
+                engine=dh_engine or "",
+                expressiveness=dh_expressiveness or "",
+            )
+        except Exception as e:
+            print(f"[WARN] 第{page_num}页数字人生成失败: {e}")
+
+        with progress_lock:
+            if res:
+                dh_results[page_idx] = res
+            dh_done += 1
+            update_progress(
+                session_id,
+                "dh_generate",
+                dh_done,
+                dh_total,
+                f"已完成 {dh_done}/{dh_total} 页数字人{mode_tag}",
+            )
+        return page_idx, res
+
+    if workers <= 1:
+        for pno, apath in dh_audio_files.items():
+            _gen_one(pno, apath)
+    else:
+        print(f"[DH] 🚀 启动 {workers} 路并发生成 {dh_total} 页数字人: pages={list(dh_audio_files.keys())}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_gen_one, pno, apath) for pno, apath in dh_audio_files.items()]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+    # ── 失败页自动回收（凭 9892 台账取回云端已扣费产物，防止网络抖动丢页或重复扣费）──
+    failed_pages = [p for p in dh_audio_files if (int(p) - 1) not in dh_results]
+    if failed_pages:
+        print(f"[RECOVER] {len(failed_pages)} 页数字人缺失，尝试从云端取回已付费产物: {failed_pages}")
+        update_progress(session_id, "dh_generate", dh_done, dh_total, "正在找回云端已生成的数字人...")
+        try:
+            recovered = recover_pending(purpose_prefix=dh_purpose_prefix)
+            for page_num in failed_pages:
+                key = f"{dh_purpose_prefix}page_{page_num}"
+                if key in recovered:
+                    dh_results[int(page_num) - 1] = recovered[key]
+                    print(f"[RECOVER] ✅ 第{page_num}页已从云端取回")
+            still = [p for p in failed_pages if (int(p) - 1) not in dh_results]
+            if still:
+                print(f"[RECOVER] 第{still}页仍无数字人（云端也没有可用产物）")
+        except Exception as e:
+            print(f"[WARN] 云端取回失败: {e}")
+
+    update_progress(session_id, "matting", dh_total, dh_total, f"数字人抠图完成 ({len(dh_results)}/{dh_total} 页)")
+    print(f"[OK] 数字人生成完成: {len(dh_results)}/{dh_total} 页")
+    return dh_results
+
+
 async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name, video_mode, session_id,
                               dh_pages=None, digital_human_photo=None, pose_assignments=None,
                               dh_provider='echomimic', pip_layout=None, dh_engine=None, dh_expressiveness=None,
@@ -2093,96 +2218,26 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
         update_progress(session_id, "done", 1, 1, "语音与 AI 初审完成，请进入审听工作台！", done=True, success=True)
         return True
 
-    # ── 阶段 3+4 (仅 presenter 模式)：数字人生成 + 视频抠图 ──
+    # ── 阶段 3+4 (仅 presenter 模式)：数字人生成 + 视频抠图（HeyGen 默认 3 路并发） ──
     dh_results = {}  # {page_idx: {"video_path": ..., "matte_path": ...}}
     if video_mode == "presenter" and dh_pages and digital_human_photo:
         try:
-            from digital_human import batch_generate_matted, auto_assign_poses
-            # 准备需要生成数字人的页面音频
             dh_audio_files = {}
             for page_num in dh_pages:
-                page_idx = page_num - 1  # 页码转索引
+                page_idx = int(page_num) - 1  # 页码转索引
                 if 0 <= page_idx < len(slides_data) and os.path.exists(slides_data[page_idx]['aud']):
-                    dh_audio_files[page_num] = slides_data[page_idx]['aud']
+                    dh_audio_files[int(page_num)] = slides_data[page_idx]['aud']
 
             if dh_audio_files:
-                # 姿态分配
-                if not pose_assignments:
-                    pose_assignments = auto_assign_poses(list(dh_audio_files.keys()))
-
-                dh_output_dir = os.path.join(temp_dir, "digital_human")
-                os.makedirs(dh_output_dir, exist_ok=True)
-                # 本次会话专属前缀：既是配额账本的用途留痕，也是失败页回收时的匹配键
-                dh_purpose_prefix = f"ppt2video:{session_id}:"
-
-                dh_total = len(dh_audio_files)
-                dh_done = 0
-                update_progress(session_id, "dh_generate", 0, dh_total, "正在生成数字人视频...")
-
-                # 逐页生成数字人视频（GPU显存限制，串行处理）
-                for page_num, audio_path in dh_audio_files.items():
-                    page_idx = page_num - 1
-                    pose = pose_assignments.get(page_num, 'neutral')
-                    # ⚠️ 每页必须用独立子目录：generate_matted_video 内部固定写
-                    # avatar_video.mp4 / alpha_matte.mp4 两个文件名，多页共用同一个
-                    # output_dir 会互相覆盖，最终所有页面都拿到最后一页的数字人视频。
-                    # （同机部署时服务端返回的是按 task_id 隔离的绝对路径，恰好绕开了
-                    #  这个问题；一旦跨机部署走 URL 下载分支就会真实踩中。）
-                    # batch_generate_matted() 里本来就是这么做的，这段内联循环漏了。
-                    page_output_dir = os.path.join(dh_output_dir, f"page_{page_num}")
-                    os.makedirs(page_output_dir, exist_ok=True)
-                    try:
-                        from digital_human import generate_matted_video
-                        result = generate_matted_video(
-                            photo_path=digital_human_photo,
-                            audio_path=audio_path,
-                            output_dir=page_output_dir,
-                            pose=pose,
-                            # purpose 同时用作"孤儿任务"回收时的页面标识，
-                            # 带上 session_id 保证跨任务唯一，不会张冠李戴
-                            purpose=f"{dh_purpose_prefix}page_{page_num}",
-                            # 用户在前端选的数字人模型（None 则用服务端默认）
-                            engine=dh_engine or "",
-                            expressiveness=dh_expressiveness or "",
-                        )
-                        if result:
-                            dh_results[page_idx] = result
-                    except Exception as e:
-                        print(f"[WARN] 第{page_num}页数字人生成失败: {e}")
-
-                    dh_done += 1
-                    update_progress(session_id, "dh_generate", dh_done, dh_total,
-                                    f"已生成 {dh_done}/{dh_total} 页数字人")
-
-                # ── 失败页自动回收 ──
-                # 有页面失败时，先别急着退化成"无数字人"：这些页的视频很可能
-                # 已经在 HeyGen 云端生成成功并且**已经扣费**了，只是本地在
-                # 轮询/下载阶段遇网络中断没拿到（2026-09-04 真实发生过，$0.32）。
-                # 凭服务端台账里的 video_id 把已付费的产物取回，补进 dh_results，
-                # 后面的渲染阶段就会正常合成数字人——用户看到的是完整成片。
-                failed_pages = [p for p in dh_audio_files if (p - 1) not in dh_results]
-                if failed_pages:
-                    print(f"[RECOVER] {len(failed_pages)} 页数字人缺失，"
-                          f"尝试从云端取回已付费产物: {failed_pages}")
-                    update_progress(session_id, "dh_generate", dh_done, dh_total,
-                                    "正在找回云端已生成的数字人...")
-                    try:
-                        from digital_human import recover_pending
-                        recovered = recover_pending(purpose_prefix=dh_purpose_prefix)
-                        for page_num in failed_pages:
-                            key = f"{dh_purpose_prefix}page_{page_num}"
-                            if key in recovered:
-                                dh_results[page_num - 1] = recovered[key]
-                                print(f"[RECOVER] ✅ 第{page_num}页已从云端取回")
-                        still = [p for p in failed_pages if (p - 1) not in dh_results]
-                        if still:
-                            print(f"[RECOVER] 第{still}页仍无数字人（云端也没有可用产物）")
-                    except Exception as e:
-                        print(f"[WARN] 云端取回失败: {e}")
-
-                update_progress(session_id, "matting", dh_total, dh_total,
-                                f"数字人抠图完成 ({len(dh_results)}/{dh_total} 页)")
-                print(f"[OK] 数字人生成完成: {len(dh_results)}/{dh_total} 页")
+                dh_results = _run_dh_pages_concurrent(
+                    session_id=session_id,
+                    dh_audio_files=dh_audio_files,
+                    digital_human_photo=digital_human_photo,
+                    temp_dir=temp_dir,
+                    pose_assignments=pose_assignments,
+                    dh_engine=dh_engine,
+                    dh_expressiveness=dh_expressiveness,
+                )
         except ImportError as e:
             print(f"[WARN] 数字人模块导入失败: {e}，跳过数字人生成")
         except Exception as e:
@@ -2609,47 +2664,25 @@ async def resume_from_review_async(session_id: str) -> bool:
         })
     total_slides = len(slides_data)
 
-    # ── 阶段 3+4 (仅 presenter 模式)：数字人生成 + 视频抠图 ──
+    # ── 阶段 3+4 (仅 presenter 模式)：数字人生成 + 视频抠图（HeyGen 默认 3 路并发 + 失败页回收） ──
     dh_results = {}
     if video_mode == "presenter" and dh_pages and digital_human_photo:
         try:
-            from digital_human import auto_assign_poses, generate_matted_video
             dh_audio_files = {}
             for page_num in dh_pages:
                 page_idx = int(page_num) - 1
                 if 0 <= page_idx < len(slides_data) and os.path.exists(slides_data[page_idx]["aud"]):
                     dh_audio_files[int(page_num)] = slides_data[page_idx]["aud"]
             if dh_audio_files:
-                if not pose_assignments:
-                    pose_assignments = auto_assign_poses(list(dh_audio_files.keys()))
-                dh_output_dir = os.path.join(temp_dir, "digital_human")
-                os.makedirs(dh_output_dir, exist_ok=True)
-                dh_purpose_prefix = f"ppt2video:{session_id}:"
-                dh_total = len(dh_audio_files)
-                dh_done = 0
-                update_progress(session_id, "dh_generate", 0, dh_total, "正在生成数字人视频...")
-                for page_num, audio_path in dh_audio_files.items():
-                    page_idx = page_num - 1
-                    pose = (pose_assignments or {}).get(page_num) or (pose_assignments or {}).get(str(page_num)) or "neutral"
-                    page_output_dir = os.path.join(dh_output_dir, f"page_{page_num}")
-                    os.makedirs(page_output_dir, exist_ok=True)
-                    try:
-                        res = generate_matted_video(
-                            photo_path=digital_human_photo,
-                            audio_path=audio_path,
-                            output_dir=page_output_dir,
-                            pose=pose,
-                            purpose=f"{dh_purpose_prefix}page_{page_num}",
-                            engine=dh_engine or "",
-                            expressiveness=dh_expressiveness or "",
-                        )
-                        dh_results[page_idx] = res
-                    except Exception as e:
-                        print(f"[WARN] [Resume] 第{page_num}页数字人生成失败: {e}")
-                    dh_done += 1
-                    update_progress(session_id, "dh_generate", dh_done, dh_total,
-                                    f"已完成 {dh_done}/{dh_total} 页数字人生成")
-                update_progress(session_id, "matting", dh_total, dh_total, "数字人视频抠图完成")
+                dh_results = _run_dh_pages_concurrent(
+                    session_id=session_id,
+                    dh_audio_files=dh_audio_files,
+                    digital_human_photo=digital_human_photo,
+                    temp_dir=temp_dir,
+                    pose_assignments=pose_assignments,
+                    dh_engine=dh_engine,
+                    dh_expressiveness=dh_expressiveness,
+                )
         except Exception as e:
             print(f"[WARN] [Resume] 数字人阶段异常: {e}")
 

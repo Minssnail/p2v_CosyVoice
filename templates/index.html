@@ -192,7 +192,7 @@
                     <summary class="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer select-none list-none hover:bg-gray-100/70 rounded-xl transition">
                         <div class="flex items-center gap-2 min-w-0">
                             <span class="text-sm font-semibold text-gray-700">⚙️ 详细设置</span>
-                            <span class="text-xs text-gray-400 hidden sm:inline">语速、语气风格、换页停顿</span>
+                            <span class="text-xs text-gray-400 hidden sm:inline">语速调节、语气风格、换页停顿</span>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
                             <span id="voice-advanced-summary" class="text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">1.00x · 默认自然 · 0.8s 停顿</span>
@@ -469,9 +469,21 @@
                 </div>
 
                 {% if digital_human_enabled %}
-                <!-- 🆕 数字人版式选择（仅 presenter 模式显示，位于演播室背景风格上方） -->
-                <div id="dh-layout-wrapper" class="mt-4 hidden">
-                    <label class="block text-sm font-semibold text-gray-700 mb-2">数字人版式</label>
+                <!-- 🆕 数字人版式折叠栏（仅 presenter 模式显示，默认折叠，含版式与尺寸/位置明细参数） -->
+                <details id="dh-layout-wrapper" class="mt-4 hidden rounded-xl bg-gray-50 border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer select-none list-none hover:bg-gray-100/70 rounded-xl transition">
+                        <div class="flex items-center gap-2 min-w-0">
+                            <span class="text-sm font-semibold text-gray-700">🖼️ 数字人版式</span>
+                            <span class="text-xs text-gray-400 hidden sm:inline">演播室半身 / 圆形头像与尺寸位置</span>
+                        </div>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="dh-layout-summary" class="text-[11px] font-medium text-cyan-700 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded-full">演播室半身 · 2/3 高度</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                            </svg>
+                        </div>
+                    </summary>
+                    <div class="px-4 pb-4 pt-3 border-t border-gray-200">
                     <div class="grid grid-cols-2 gap-3">
                         <label class="cursor-pointer">
                             <input type="radio" name="dh_layout_style" value="studio"
@@ -502,16 +514,136 @@
                             </div>
                         </label>
                     </div>
-                </div>
+
+                    <!-- 数字人版式明细参数（收进数字人版式折叠栏内） -->
+                    <div id="dh-layout-options-wrapper" class="hidden">
+                        <!-- 演播室半身模式参数：高度占画面比例 -->
+                        <div id="dh-studio-options" class="mt-4">
+                            <label class="block text-sm font-semibold text-gray-700 mb-2">数字人高度占画面比例</label>
+                            <div class="grid grid-cols-3 gap-3">
+                                {% set ratio_opts = [
+                                    ('0.6667', '三分之二', '2/3', '人物较大，推荐'),
+                                    ('0.5',    '二分之一', '1/2', '均衡，适中'),
+                                    ('0.3333', '三分之一', '1/3', '人物较小，突出 PPT 内容')
+                                ] %}
+                                {% for val, name, frac, desc in ratio_opts %}
+                                <label class="cursor-pointer">
+                                    <input type="radio" name="dh_height_ratio" value="{{ val }}"
+                                           class="peer sr-only" {% if val == '0.6667' %}checked{% endif %}>
+                                    <div class="px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:bg-gray-50
+                                                peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center">
+                                        <div class="text-lg font-bold text-gray-700">{{ frac }}</div>
+                                        <div class="text-xs font-semibold text-gray-600 mt-0.5">{{ name }}</div>
+                                        <div class="text-[11px] text-gray-400 mt-1 leading-tight">{{ desc }}</div>
+                                    </div>
+                                </label>
+                                {% endfor %}
+                            </div>
+                            <p class="text-xs text-gray-400 mt-2">
+                                数字人固定位于画面右侧、底部贴合地面；版式与尺寸只影响合成画面，生成后也可零费用重合成。
+                            </p>
+                            <!-- 数字人·演播室半身模式时，#studio-bg-picker 自动折叠移入此处 -->
+                            <div id="dh-studio-bg-slot" class="mt-3"></div>
+                        </div>
+
+                        <!-- 圆形头像模式参数：位置 + 大小 + 圆内底色 -->
+                        <div id="dh-circle-options" class="mt-4 hidden space-y-4 p-4 rounded-xl bg-white border border-gray-200">
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-700 mb-2">头像位置</label>
+                                <div class="grid grid-cols-4 gap-2">
+                                    {% set c_positions = [
+                                        ('bottom_right', '右下角'),
+                                        ('bottom_left',  '左下角'),
+                                        ('top_right',    '右上角'),
+                                        ('top_left',     '左上角')
+                                    ] %}
+                                    {% for pval, plabel in c_positions %}
+                                    <label class="cursor-pointer">
+                                        <input type="radio" name="dh_circle_position" value="{{ pval }}"
+                                               class="peer sr-only" {% if pval == 'bottom_right' %}checked{% endif %}>
+                                        <div class="px-2 py-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
+                                                    peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center text-xs font-semibold text-gray-700">
+                                            {{ plabel }}
+                                        </div>
+                                    </label>
+                                    {% endfor %}
+                                </div>
+                            </div>
+
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-700 mb-2">圆圈大小</label>
+                                <div class="grid grid-cols-3 gap-2">
+                                    {% set c_sizes = [
+                                        ('0.28', '大', '突出人物'),
+                                        ('0.24', '中（推荐）', '协调均衡'),
+                                        ('0.20', '小', '精巧不遮字')
+                                    ] %}
+                                    {% for sval, slabel, sdesc in c_sizes %}
+                                    <label class="cursor-pointer">
+                                        <input type="radio" name="dh_circle_ratio" value="{{ sval }}"
+                                               class="peer sr-only" {% if sval == '0.24' %}checked{% endif %}>
+                                        <div class="px-2 py-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
+                                                    peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center">
+                                            <div class="text-xs font-bold text-gray-700">{{ slabel }}</div>
+                                            <div class="text-[10px] text-gray-400 mt-0.5">{{ sdesc }}</div>
+                                        </div>
+                                    </label>
+                                    {% endfor %}
+                                </div>
+                            </div>
+
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-700 mb-2">圆内底色</label>
+                                <div class="grid grid-cols-5 gap-2">
+                                    {% set c_bgs = [
+                                        ('soft_blue',  '淡灰蓝', '#DCE6F2'),
+                                        ('warm_ivory', '暖米白', '#EFE7D8'),
+                                        ('pure_white', '纯净白', '#F8FAFC'),
+                                        ('deep_navy',  '深藏青', '#1E3250'),
+                                        ('tech_cyan',  '科技青', '#163848')
+                                    ] %}
+                                    {% for bval, blabel, bhex in c_bgs %}
+                                    <label class="cursor-pointer">
+                                        <input type="radio" name="dh_circle_bg" value="{{ bval }}"
+                                               class="peer sr-only" {% if bval == 'soft_blue' %}checked{% endif %}>
+                                        <div class="p-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
+                                                    peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all flex flex-col items-center gap-1">
+                                            <span class="w-5 h-5 rounded-full border border-gray-300 shadow-inner" style="background: {{ bhex }};"></span>
+                                            <span class="text-[11px] font-medium text-gray-700">{{ blabel }}</span>
+                                        </div>
+                                    </label>
+                                    {% endfor %}
+                                </div>
+                            </div>
+                            <p class="text-[11px] text-gray-400">
+                                全屏 PPT 叠加圆形头肩数字人；生成完成后仍可在预览页零费用切换版式、位置与配色。
+                            </p>
+                        </div>
+                    </div>
+                    </div>
+                </details>
                 {% endif %}
 
-                <!-- 🆕 演播室学科背景选择（演播室模式 或 数字人·演播室半身模式 时显示） -->
+                <!-- 演播室模式独立挂载锚点 -->
+                <div id="studio-bg-home-anchor"></div>
+                <!-- 🆕 演播室学科背景选择（演播室模式独立展示；数字人·演播室半身模式自动收纳进「数字人版式」折叠栏内） -->
                 {% if studio_bg_presets %}
-                <div id="studio-bg-picker" class="mt-4 p-4 rounded-xl bg-gray-50 border border-gray-200">
-                    <div class="flex items-center justify-between mb-3">
-                        <label class="text-sm font-semibold text-gray-700">演播室背景风格</label>
-                        <span class="text-xs text-gray-400">适配不同学科课程，数字人演播室模式亦可事后零费用切换</span>
-                    </div>
+                <details id="studio-bg-picker" class="mt-4 rounded-xl bg-gray-50 border border-gray-200 group" open>
+                    <summary class="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer select-none list-none hover:bg-gray-100/70 rounded-xl transition">
+                        <div class="flex items-center gap-2 min-w-0">
+                            <span class="text-sm font-semibold text-gray-700">🎨 演播室背景风格</span>
+                            <span class="text-xs text-gray-400 hidden sm:inline">适配不同学科课程，事后可零费用切换</span>
+                        </div>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="studio-bg-summary" class="text-[11px] font-medium text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
+                                {{ (studio_bg_presets.get('tech') or {}).get('label', '现代科技') }}
+                            </span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                            </svg>
+                        </div>
+                    </summary>
+                    <div class="px-4 pb-4 pt-3 border-t border-gray-200">
                     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                         {% for bg_key, bg_info in studio_bg_presets.items() %}
                         <label class="cursor-pointer group">
@@ -532,113 +664,8 @@
                         </label>
                         {% endfor %}
                     </div>
-                </div>
-                {% endif %}
-
-                {% if digital_human_enabled %}
-                <!-- 数字人版式明细参数（仅 presenter 模式显示） -->
-                <div id="dh-layout-options-wrapper" class="hidden">
-                    <!-- 演播室半身模式参数：高度占画面比例 -->
-                    <div id="dh-studio-options" class="mt-4">
-                        <label class="block text-sm font-semibold text-gray-700 mb-2">数字人高度占画面比例</label>
-                        <div class="grid grid-cols-3 gap-3">
-                            {% set ratio_opts = [
-                                ('0.6667', '三分之二', '2/3', '人物较大，推荐'),
-                                ('0.5',    '二分之一', '1/2', '均衡，适中'),
-                                ('0.3333', '三分之一', '1/3', '人物较小，突出 PPT 内容')
-                            ] %}
-                            {% for val, name, frac, desc in ratio_opts %}
-                            <label class="cursor-pointer">
-                                <input type="radio" name="dh_height_ratio" value="{{ val }}"
-                                       class="peer sr-only" {% if val == '0.6667' %}checked{% endif %}>
-                                <div class="px-3 py-3 rounded-xl border-2 border-gray-200 bg-white hover:bg-gray-50
-                                            peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center">
-                                    <div class="text-lg font-bold text-gray-700">{{ frac }}</div>
-                                    <div class="text-xs font-semibold text-gray-600 mt-0.5">{{ name }}</div>
-                                    <div class="text-[11px] text-gray-400 mt-1 leading-tight">{{ desc }}</div>
-                                </div>
-                            </label>
-                            {% endfor %}
-                        </div>
-                        <p class="text-xs text-gray-400 mt-2">
-                            数字人固定位于画面右侧、底部贴合地面；版式与尺寸只影响合成画面，生成后也可零费用重合成。
-                        </p>
                     </div>
-
-                    <!-- 圆形头像模式参数：位置 + 大小 + 圆内底色 -->
-                    <div id="dh-circle-options" class="mt-4 hidden space-y-4 p-4 rounded-xl bg-gray-50 border border-gray-200">
-                        <div>
-                            <label class="block text-xs font-semibold text-gray-700 mb-2">头像位置</label>
-                            <div class="grid grid-cols-4 gap-2">
-                                {% set c_positions = [
-                                    ('bottom_right', '右下角'),
-                                    ('bottom_left',  '左下角'),
-                                    ('top_right',    '右上角'),
-                                    ('top_left',     '左上角')
-                                ] %}
-                                {% for pval, plabel in c_positions %}
-                                <label class="cursor-pointer">
-                                    <input type="radio" name="dh_circle_position" value="{{ pval }}"
-                                           class="peer sr-only" {% if pval == 'bottom_right' %}checked{% endif %}>
-                                    <div class="px-2 py-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
-                                                peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center text-xs font-semibold text-gray-700">
-                                        {{ plabel }}
-                                    </div>
-                                </label>
-                                {% endfor %}
-                            </div>
-                        </div>
-
-                        <div>
-                            <label class="block text-xs font-semibold text-gray-700 mb-2">圆圈大小</label>
-                            <div class="grid grid-cols-3 gap-2">
-                                {% set c_sizes = [
-                                    ('0.28', '大', '突出人物'),
-                                    ('0.24', '中（推荐）', '协调均衡'),
-                                    ('0.20', '小', '精巧不遮字')
-                                ] %}
-                                {% for sval, slabel, sdesc in c_sizes %}
-                                <label class="cursor-pointer">
-                                    <input type="radio" name="dh_circle_ratio" value="{{ sval }}"
-                                           class="peer sr-only" {% if sval == '0.24' %}checked{% endif %}>
-                                    <div class="px-2 py-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
-                                                peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center">
-                                        <div class="text-xs font-bold text-gray-700">{{ slabel }}</div>
-                                        <div class="text-[10px] text-gray-400 mt-0.5">{{ sdesc }}</div>
-                                    </div>
-                                </label>
-                                {% endfor %}
-                            </div>
-                        </div>
-
-                        <div>
-                            <label class="block text-xs font-semibold text-gray-700 mb-2">圆内底色</label>
-                            <div class="grid grid-cols-5 gap-2">
-                                {% set c_bgs = [
-                                    ('soft_blue',  '淡灰蓝', '#DCE6F2'),
-                                    ('warm_ivory', '暖米白', '#EFE7D8'),
-                                    ('pure_white', '纯净白', '#F8FAFC'),
-                                    ('deep_navy',  '深藏青', '#1E3250'),
-                                    ('tech_cyan',  '科技青', '#163848')
-                                ] %}
-                                {% for bval, blabel, bhex in c_bgs %}
-                                <label class="cursor-pointer">
-                                    <input type="radio" name="dh_circle_bg" value="{{ bval }}"
-                                           class="peer sr-only" {% if bval == 'soft_blue' %}checked{% endif %}>
-                                    <div class="p-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
-                                                peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all flex flex-col items-center gap-1">
-                                        <span class="w-5 h-5 rounded-full border border-gray-300 shadow-inner" style="background: {{ bhex }};"></span>
-                                        <span class="text-[11px] font-medium text-gray-700">{{ blabel }}</span>
-                                    </div>
-                                </label>
-                                {% endfor %}
-                            </div>
-                        </div>
-                        <p class="text-[11px] text-gray-400">
-                            全屏 PPT 叠加圆形头肩数字人；生成完成后仍可在预览页零费用切换版式、位置与配色。
-                        </p>
-                    </div>
-                </div>
+                </details>
                 {% endif %}
             </div>
 
@@ -701,8 +728,21 @@
                     </div>
                     <p class="text-xs text-gray-400 mt-2">费用按数字人视频时长计算，仅数字人出场页面计费。</p>
 
-                    <!-- 姿态预设（仅支持动作的模型显示） -->
-                    <div id="dh-pose-panel" class="mt-4 hidden">
+                    <!-- 姿态预设 + 动作表现力折叠栏（仅支持动作的模型显示，默认折叠） -->
+                    <details id="dh-pose-panel" class="mt-4 hidden rounded-xl bg-gray-50 border border-gray-200 group">
+                        <summary class="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer select-none list-none hover:bg-gray-100/70 rounded-xl transition">
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="text-sm font-semibold text-gray-700">⚙️ 详细设置</span>
+                                <span id="dh-pose-subtitle" class="text-xs text-gray-400 hidden sm:inline">姿态预设、动作表现力</span>
+                            </div>
+                            <div class="flex items-center gap-2 shrink-0">
+                                <span id="dh-pose-summary" class="text-[11px] font-medium text-cyan-700 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded-full">讲解姿态 · 表现力：高</span>
+                                <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                                </svg>
+                            </div>
+                        </summary>
+                        <div class="px-4 pb-4 pt-3 border-t border-gray-200">
                         <label class="block text-sm font-semibold text-gray-700 mb-2">
                             姿态预设 <span class="text-xs font-normal text-gray-400">（应用于所有数字人页面）</span>
                         </label>
@@ -718,7 +758,7 @@
                             {% for pid, emoji, name, use in poses %}
                             <label class="cursor-pointer">
                                 <input type="radio" name="dh_pose" value="{{ pid }}"
-                                       class="peer sr-only" {% if pid == 'presenting' %}checked{% endif %}>
+                                       class="peer sr-only" {% if pid == 'explaining' %}checked{% endif %}>
                                 <div class="px-2 py-2 rounded-lg border-2 border-gray-200 bg-white hover:bg-gray-50
                                             peer-checked:border-cyan-500 peer-checked:bg-cyan-50 transition-all text-center">
                                     <div class="text-lg leading-none">{{ emoji }}</div>
@@ -754,25 +794,67 @@
                                 {% endfor %}
                             </div>
                         </div>
-                    </div>
+                        </div>
+                    </details>
                 </div>
 
                 <script>
                     // 姿态面板在支持 motionPrompt 的模型（Avatar IV / Avatar 6 Turbo）下显示；
-                    // 动作表现力仅 Avatar IV 支持，切换到其他引擎时自动隐藏。
+                    // 动作表现力仅 Avatar IV 支持，切换到其他引擎时自动隐藏。同时实时刷新折叠栏摘要。
                     (function () {
                         const panel = document.getElementById('dh-pose-panel');
                         const exprPanel = document.getElementById('dh-expressiveness-panel');
+                        const poseSum = document.getElementById('dh-pose-summary');
+                        const layoutSum = document.getElementById('dh-layout-summary');
+
+                        function syncPoseSummary() {
+                            if (!poseSum) return;
+                            const pRadio = document.querySelector('input[name="dh_pose"]:checked');
+                            const pName = pRadio?.closest('label')?.querySelector('.text-xs.font-semibold')?.textContent?.trim() || '讲解姿态';
+                            const sel = document.querySelector('.dh-engine-radio:checked');
+                            const showExpr = sel && sel.dataset.expressiveness === '1';
+                            if (showExpr) {
+                                const eRadio = document.querySelector('input[name="dh_expressiveness"]:checked');
+                                const eName = eRadio?.closest('label')?.querySelector('.text-sm.font-bold')?.textContent?.trim() || '高';
+                                poseSum.textContent = `${pName} · 表现力：${eName}`;
+                            } else {
+                                poseSum.textContent = pName;
+                            }
+                        }
+
+                        function syncLayoutSummary() {
+                            if (!layoutSum) return;
+                            const style = document.querySelector('input[name="dh_layout_style"]:checked')?.value || 'studio';
+                            if (style === 'circle') {
+                                const pos = document.querySelector('input[name="dh_circle_position"]:checked')?.closest('label')?.textContent?.trim() || '右下角';
+                                const sz = document.querySelector('input[name="dh_circle_ratio"]:checked')?.closest('label')?.querySelector('.text-xs.font-bold')?.textContent?.trim()?.replace('（推荐）', '') || '中';
+                                layoutSum.textContent = `圆形头像 · ${pos} · ${sz}`;
+                            } else {
+                                const frac = document.querySelector('input[name="dh_height_ratio"]:checked')?.closest('label')?.querySelector('.text-lg.font-bold')?.textContent?.trim() || '2/3';
+                                const bgLbl = document.querySelector('input[name="studio_bg"]:checked')?.closest('label')?.querySelector('.text-xs.font-bold')?.textContent?.trim() || '现代科技';
+                                layoutSum.textContent = `演播室半身 · ${frac} 高度 · ${bgLbl}`;
+                            }
+                        }
+                        window.syncLayoutSummary = syncLayoutSummary;
+
                         function syncPosePanel() {
                             const sel = document.querySelector('.dh-engine-radio:checked');
                             const showMotion = sel && sel.dataset.motion === '1';
                             const showExpr = sel && sel.dataset.expressiveness === '1';
                             panel.classList.toggle('hidden', !showMotion);
                             if (exprPanel) exprPanel.classList.toggle('hidden', !showExpr);
+                            const subEl = document.getElementById('dh-pose-subtitle');
+                            if (subEl) subEl.textContent = showExpr ? '姿态预设、动作表现力' : '姿态预设';
+                            syncPoseSummary();
                         }
                         document.querySelectorAll('.dh-engine-radio')
                             .forEach(r => r.addEventListener('change', syncPosePanel));
+                        document.querySelectorAll('input[name="dh_pose"], input[name="dh_expressiveness"]')
+                            .forEach(r => r.addEventListener('change', syncPoseSummary));
+                        document.querySelectorAll('input[name="dh_layout_style"], input[name="dh_height_ratio"], input[name="dh_circle_position"], input[name="dh_circle_ratio"], input[name="dh_circle_bg"]')
+                            .forEach(r => r.addEventListener('change', syncLayoutSummary));
                         syncPosePanel();
+                        syncLayoutSummary();
                     })();
                 </script>
                 {% endif %}
@@ -981,13 +1063,39 @@
             if (circleBox) circleBox.classList.toggle('hidden', !isCircle);
             if (picker) {
                 const showBg = (mode === 'studio') || (isPresenter && !isCircle);
+                const dhSlot = document.getElementById('dh-studio-bg-slot');
+                const homeAnchor = document.getElementById('studio-bg-home-anchor');
+                if (isPresenter && !isCircle && dhSlot) {
+                    if (picker.parentElement !== dhSlot) dhSlot.appendChild(picker);
+                    picker.classList.remove('mt-4');
+                    picker.classList.add('mt-2', 'bg-white');
+                    picker.open = true;
+                } else if (homeAnchor && homeAnchor.parentElement) {
+                    if (picker.parentElement !== homeAnchor.parentElement || picker.previousElementSibling !== homeAnchor) {
+                        homeAnchor.insertAdjacentElement('afterend', picker);
+                    }
+                    picker.classList.remove('mt-2', 'bg-white');
+                    picker.classList.add('mt-4');
+                    picker.open = true;
+                }
                 picker.classList.toggle('hidden', !showBg);
             }
+            if (typeof window.syncLayoutSummary === 'function') window.syncLayoutSummary();
         }
         window.syncStudioBgPicker = syncStudioBgPicker;
+        function syncStudioBgSummary() {
+            const sumEl = document.getElementById('studio-bg-summary');
+            const sel = document.querySelector('input[name="studio_bg"]:checked');
+            const lbl = sel?.closest('label')?.querySelector('.text-xs.font-bold')?.textContent?.trim();
+            if (sumEl && lbl) sumEl.textContent = lbl;
+            if (typeof window.syncLayoutSummary === 'function') window.syncLayoutSummary();
+        }
+        document.querySelectorAll('input[name="studio_bg"]')
+            .forEach(r => r.addEventListener('change', syncStudioBgSummary));
         document.querySelectorAll('.dh-layout-radio')
             .forEach(r => r.addEventListener('change', syncStudioBgPicker));
         syncStudioBgPicker();
+        syncStudioBgSummary();
 
         // ─── 语音先审听开关联动（数字人模式默认开启，普通/演播室默认关闭）───
         let _reviewUserTouched = false;
@@ -1722,7 +1830,7 @@
                             <span class="text-xs font-bold text-gray-600">P${slide.page}</span>
                             <span id="page-badge-${slide.page}" class="hidden"></span>
                             ${hasNotes
-                                ? `<span class="text-xs text-gray-400">约 ${slide.est_seconds}s · ${slide.char_count} 字</span>`
+                                ? `<span class="text-xs text-gray-400">约 ${slide.est_seconds}s · ${slide.char_count} 字</span>${(slide.est_seconds || 0) > 240 ? '<span class="px-1.5 py-0.5 rounded bg-orange-50 text-orange-700 border border-orange-200 text-[10px] font-semibold" title="单页音频超 4 分钟，数字人云端渲染耗时较长且有超时风险">⏱️ 超4分钟</span>' : ''}`
                                 : '<span class="text-xs text-gray-400">（无备注）</span>'}
                         </div>
                         <p class="text-xs text-gray-500 leading-relaxed line-clamp-3">${hasNotes ? slide.notes : '无备注内容'}</p>
@@ -1833,10 +1941,10 @@
             const d = _pptPreviewData || {};
             const totalSec = d.total_est_seconds || 0;
             const limitSec = d.dh_limit_seconds || 0;
-            const ratio    = d.dh_ratio_limit || 0.10;
+            const ratio    = d.dh_ratio_limit || 0.35;
             // 兜底值须与后端 DH_DURATION_LIMIT_MIN_DH 默认值一致，
             // 否则接口没返回该字段时前后端判定会不一致
-            const minDH    = d.dh_limit_min_dh || 300;
+            const minDH    = d.dh_limit_min_dh || 360;
             const selSec   = checked.reduce((s, cb) => s + parseFloat(cb.dataset.sec || 0), 0);
             // 门槛看的是"数字人时长"而非全片时长：数字人用得少（默认 5 分钟
             // 以内）一律放行；用量本身大了，才额外要求不超过全片的 10%

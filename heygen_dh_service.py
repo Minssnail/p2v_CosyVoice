@@ -76,7 +76,7 @@ _DEFAULT_HEYGEN_CONFIG = {
 
     "matte_mode": "split",
 
-    "max_concurrent": 1,
+    "max_concurrent": 3,
     "poll_interval": 5,
     "timeout": 900,
     "max_retries": 2,
@@ -123,6 +123,23 @@ def load_config() -> tuple[dict, dict]:
         cfg = dict(_DEFAULT_HEYGEN_CONFIG)
         print("[HeyGen-DH] ⚠️ 未找到 config_local.py 中的 HEYGEN_CONFIG，使用默认值（plan_tier=free, provider=mock）")
 
+    # 允许通过环境变量覆盖（便于隔离端口做零费用 mock 压测，不修改 config_local.py）
+    if os.environ.get("HEYGEN_PROVIDER_OVERRIDE"):
+        cfg["provider"] = os.environ["HEYGEN_PROVIDER_OVERRIDE"].strip()
+    if os.environ.get("HEYGEN_MAX_CONCURRENT_OVERRIDE"):
+        cfg["max_concurrent"] = max(1, int(os.environ["HEYGEN_MAX_CONCURRENT_OVERRIDE"]))
+    if os.environ.get("HEYGEN_MOCK_LATENCY_OVERRIDE"):
+        cfg["mock_latency"] = float(os.environ["HEYGEN_MOCK_LATENCY_OVERRIDE"])
+    if os.environ.get("HEYGEN_WORK_DIR_OVERRIDE"):
+        wd = os.environ["HEYGEN_WORK_DIR_OVERRIDE"].strip()
+        cfg["work_dir"] = wd
+        cfg["avatar_registry_path"] = os.path.join(wd, "mock_avatars.json")
+        cfg["voice_registry_path"] = os.path.join(wd, "mock_voices.json")
+        cfg["pending_ledger_path"] = os.path.join(wd, "mock_pending.json")
+        cfg["quota_ledger_path"] = os.path.join(wd, "mock_quota.json")
+    if os.environ.get("HEYGEN_PLAN_TIER_OVERRIDE"):
+        cfg["plan_tier"] = os.environ["HEYGEN_PLAN_TIER_OVERRIDE"].strip()
+
     # 相对路径统一锚定到项目根目录，服务从任意 cwd 启动都不会跑偏
     cfg["work_dir"] = _abspath(cfg["work_dir"])
     cfg["avatar_registry_path"] = _abspath(cfg["avatar_registry_path"])
@@ -157,6 +174,8 @@ credit_guard = CreditGuard(CFG, provider=provider)
 task_manager = TaskManager(max_concurrent=CFG.get("max_concurrent", 1))
 pending_ledger = PendingLedger(CFG["pending_ledger_path"])
 
+import threading
+_MATTING_LOCK = threading.Lock()
 _start_time = time.time()
 
 _CONTENT_TYPES = {
@@ -483,8 +502,9 @@ def _finalize_generation(task_id: str, update, out_dir: str, video_id: str, *,
 
     matte_mode = matte_mode_override or CFG["matte_mode"]
     crop_bottom = int(CFG.get("watermark_crop_px", 0)) if watermark_policy == "crop" else 0
-    pair = media.to_matted_pair(raw_path, out_dir, mode=matte_mode,
-                                crop_bottom=crop_bottom)
+    with _MATTING_LOCK:
+        pair = media.to_matted_pair(raw_path, out_dir, mode=matte_mode,
+                                    crop_bottom=crop_bottom)
 
     if not CFG.get("keep_raw_webm", False) and os.path.isfile(raw_path):
         try:
@@ -900,8 +920,8 @@ def main():
 
     try:
         from waitress import serve as waitress_serve
-        print(f"[HeyGen-DH] 🚀 Waitress 服务器启动: http://{args.host}:{args.port}")
-        waitress_serve(app, host=args.host, port=args.port)
+        print(f"[HeyGen-DH] 🚀 Waitress 服务器启动: http://{args.host}:{args.port} (max_concurrent={CFG['max_concurrent']}, threads=12)")
+        waitress_serve(app, host=args.host, port=args.port, threads=12)
     except ImportError:
         print("[HeyGen-DH] ⚠️ waitress 未安装，回退至 Flask 开发服务器")
         app.run(host=args.host, port=args.port, debug=False)

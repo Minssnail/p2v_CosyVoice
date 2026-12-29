@@ -21,16 +21,15 @@ DIGITAL_HUMAN_ENABLED = os.environ.get('DIGITAL_HUMAN_ENABLED', '0') == '1'
 ALLOW_TTS_PROVIDER_SWITCH = DIGITAL_HUMAN_ENABLED and bool(DASHSCOPE_API_KEY)
 
 # 数字人时长占全片总时长的上限比例。数字人按秒计费（Avatar III ~$0.02/秒、
-# IV ~$0.04/秒），而 PPT 其余页面只是本地渲染、几乎零成本；限制这个比例
+# IV ~$0.10/秒），而 PPT 其余页面只是本地渲染、几乎零成本；限制这个比例
 # 可以避免用户一次勾选过多页面导致费用失控。
-DH_DURATION_RATIO_LIMIT = float(os.environ.get('DH_DURATION_RATIO_LIMIT', '0.10'))
+DH_DURATION_RATIO_LIMIT = float(os.environ.get('DH_DURATION_RATIO_LIMIT', '0.35'))
 
-# 比例限制的生效门槛：**预估的数字人视频时长**超过此值才启用 10% 限制。
-# 注意门槛看的是数字人时长而非全片时长——数字人用得少时（5 分钟以内）
-# 一律放行，不必受比例约束；只有数字人用量本身已经不小时，才额外要求它
-# 不超过全片的 10%，把成本真正会失控的场景兜住。
-# 5 分钟约合 Avatar III $5.0 / Avatar IV $11.1，作为开始介入成本控制的起点。
-DH_DURATION_LIMIT_MIN_DH = float(os.environ.get('DH_DURATION_LIMIT_MIN_DH', '300'))
+# 比例限制的生效门槛：**预估的数字人视频时长**超过此值才启用 35% 限制。
+# 注意门槛看的是数字人时长而非全片时长——数字人用得少时（6 分钟以内）
+# 一律放行，不必受比例约束；只有数字人用量超过 6 分钟时，才额外要求它
+# 不超过全片的 35%，把成本真正会失控的场景兜住。
+DH_DURATION_LIMIT_MIN_DH = float(os.environ.get('DH_DURATION_LIMIT_MIN_DH', '360'))
 
 def _get_live_instances():
     """获取当前活跃的 CosyVoice 实例（同步版本，用于音色管理）"""
