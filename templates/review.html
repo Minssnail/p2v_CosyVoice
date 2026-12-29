@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>语音审听与 AI 质检工作台 - AI PPT 转视频</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @keyframes hourglassFlip {
+            0%, 35% { transform: rotate(0deg); }
+            50%, 85% { transform: rotate(180deg); }
+            100% { transform: rotate(360deg); }
+        }
+        .hourglass-anim {
+            display: inline-block;
+            animation: hourglassFlip 2.2s ease-in-out infinite;
+        }
+        @keyframes dotsCycle {
+            0%   { content: ''; }
+            25%  { content: '.'; }
+            50%  { content: '..'; }
+            75%  { content: '...'; }
+            100% { content: ''; }
+        }
+        .dots-anim::after {
+            content: '';
+            display: inline-block;
+            min-width: 1.2em;
+            text-align: left;
+            animation: dotsCycle 1.4s steps(1, end) infinite;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen pb-28">
+    <!-- 顶部栏 -->
+    <header class="bg-white border-b border-gray-200 sticky top-0 z-30">
+        <div class="max-w-5xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between gap-3">
+            <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                    <span class="text-xl">🎧</span>
+                    <h1 class="text-lg font-bold text-gray-900 truncate">语音审听与 AI 质检工作台</h1>
+                </div>
+                <p class="text-xs text-gray-500 mt-0.5 truncate">
+                    {{ (state.review_meta or {}).get('title') or session_id }} · 共 {{ state.slides|length }} 页 · 确认发音无误后再启动后续合成
+                </p>
+            </div>
+            <a href="/" class="px-3.5 py-2 rounded-lg border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 shrink-0">
+                ← 返回首页
+            </a>
+        </div>
+    </header>
+
+    <main class="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-5">
+        <!-- AI 初审总览 + 筛选栏 -->
+        <div class="bg-white rounded-2xl border border-gray-200 p-4 sm:p-5 shadow-sm">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex items-center gap-3 flex-wrap">
+                    <span class="text-sm font-bold text-gray-800">🤖 AI 初审报告总览</span>
+                    <button type="button" id="stat-pass" data-stat-filter="pass" title="点击仅查看通过页，再次点击恢复全部"
+                            class="stat-filter-btn cursor-pointer px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition">✅ 通过 0</button>
+                    <button type="button" id="stat-error" data-stat-filter="error" title="点击仅查看检出错读页，再次点击恢复全部"
+                            class="stat-filter-btn cursor-pointer px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition">❌ 检出错读 0</button>
+                    <button type="button" id="stat-warn" data-stat-filter="warn" title="点击仅查看轻微含糊页，再次点击恢复全部"
+                            class="stat-filter-btn cursor-pointer px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 transition">🔍 轻微含糊 0</button>
+                    <button type="button" id="stat-unchecked" data-stat-filter="unchecked" title="点击仅查看待人工听页，再次点击恢复全部"
+                            class="stat-filter-btn hidden cursor-pointer px-2.5 py-0.5 rounded-full text-xs font-semibold bg-gray-100 text-gray-600 border border-gray-200 hover:bg-gray-200 transition">⚪ 待人工听 0</button>
+                </div>
+                <div class="flex items-center gap-1.5 text-xs">
+                    <button type="button" data-filter="all" class="filter-btn px-3 py-1.5 rounded-full bg-blue-600 text-white font-medium">全部页面</button>
+                    <button type="button" data-filter="issue" class="filter-btn px-3 py-1.5 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-50 font-medium">仅看异常页</button>
+                    {% if state.video_mode == 'presenter' %}
+                    <button type="button" data-filter="dh" class="filter-btn px-3 py-1.5 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-50 font-medium">仅看数字人页</button>
+                    {% endif %}
+                </div>
+            </div>
+            <p class="text-xs text-gray-500 mt-2">
+                提示：AI 已自动过滤同音异形字（如「得/的」「五/5」），重点标出错读字、漏读及并列连读异常。修改下方「语音朗读稿」后点击「仅重合成该页语音」即可几秒微调发音，<b>不影响屏幕硬字幕原文</b>。
+            </p>
+        </div>
+
+        <!-- 逐页审听卡片列表 -->
+        <div id="slides-container" class="space-y-4">
+            {% for s in state.slides %}
+            {% set st = (s.audit or {}).get('status', 'unchecked') %}
+            <div class="slide-card bg-white rounded-2xl border-2 {% if st == 'error' %}border-red-300{% elif st == 'warn' %}border-slate-300{% else %}border-gray-200{% endif %} p-4 sm:p-5 shadow-sm transition"
+                 data-page="{{ s.page_num }}" data-status="{{ st }}" data-dh="{{ '1' if s.is_dh else '0' }}">
+                <div class="flex flex-col sm:flex-row gap-4">
+                    <!-- 左侧缩略图 -->
+                    <div class="sm:w-48 shrink-0">
+                        <div class="relative aspect-video rounded-xl overflow-hidden bg-gray-100 border border-gray-200">
+                            <img src="/static/review/{{ session_id }}/images/{{ s.page_num }}.png" alt="第{{ s.page_num }}页" class="w-full h-full object-cover">
+                            <span class="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-md bg-black/75 text-white text-xs font-bold">P{{ s.page_num }}</span>
+                            {% if s.is_dh %}
+                            <span class="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-md bg-cyan-600 text-white text-[11px] font-semibold">🧑 数字人</span>
+                            {% endif %}
+                            <span id="dur-badge-{{ s.page_num }}" class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[11px] tabular-nums">{{ '%.1f'|format(s.duration or 0) }}s</span>
+                        </div>
+                    </div>
+
+                    <!-- 右侧音频 + AI 报告 + 朗读稿微调 -->
+                    <div class="flex-1 min-w-0 space-y-3">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="text-sm font-bold text-gray-800">第 {{ s.page_num }} 页</span>
+                                <span id="audit-badge-{{ s.page_num }}" class="px-2 py-0.5 rounded-full text-xs font-semibold
+                                    {% if st == 'pass' %}bg-emerald-50 text-emerald-700 border border-emerald-200
+                                    {% elif st == 'error' %}bg-red-50 text-red-700 border border-red-200
+                                    {% elif st == 'warn' %}bg-slate-100 text-slate-700 border border-slate-200
+                                    {% else %}bg-gray-100 text-gray-600 border border-gray-200{% endif %}">
+                                    {% if st == 'pass' %}✅ 通过{% elif st == 'error' %}❌ 检出错读{% elif st == 'warn' %}🔍 轻微含糊{% else %}⚪ 待人工听{% endif %}
+                                </span>
+                                <span id="audit-summary-{{ s.page_num }}" class="text-xs text-gray-500">{{ (s.audit or {}).get('summary', '') }}</span>
+                            </div>
+                        </div>
+
+                        <!-- 音频播放器 -->
+                        <audio id="audio-{{ s.page_num }}" controls preload="none" class="w-full h-10"
+                               src="/static/review/{{ session_id }}/audio/{{ s.page_num }}.wav"></audio>
+
+                        <!-- AI 检出问题详情（两级提醒：confirmed 红标必看 / subtle 灰蓝轻微含糊） -->
+                        <div id="issues-box-{{ s.page_num }}" class="{% if not (s.audit or {}).get('issues') %}hidden{% endif %} p-3 rounded-xl {% if st == 'error' %}bg-amber-50/80 border border-amber-200{% else %}bg-slate-50/90 border border-slate-200{% endif %} space-y-2 text-xs">
+                            {% for iss in (s.audit or {}).get('issues', []) %}
+                            {% set is_subtle = (iss.tier == 'subtle') %}
+                            <div class="flex items-start gap-2">
+                                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0
+                                    {% if is_subtle %}bg-slate-200 text-slate-700
+                                    {% elif iss.type == 'mispronounce' %}bg-red-100 text-red-700
+                                    {% elif iss.type == 'missing' %}bg-orange-100 text-orange-700
+                                    {% else %}bg-amber-100 text-amber-800{% endif %}">
+                                    {% if is_subtle %}轻微含糊{% elif iss.type == 'mispronounce' %}错读{% elif iss.type == 'missing' %}漏读{% else %}断句{% endif %}
+                                </span>
+                                <div class="text-gray-700 leading-relaxed flex-1">
+                                    {% if iss.time_range %}
+                                    <button type="button" onclick="jumpAudio({{ s.page_num }}, {{ iss.start_sec or 0 }})"
+                                            class="inline-flex items-center gap-1 mr-1.5 px-1.5 py-0.5 rounded {% if is_subtle %}bg-slate-600 hover:bg-slate-700{% else %}bg-blue-600 hover:bg-blue-700{% endif %} text-white text-[10px] font-semibold transition tabular-nums">
+                                        ▶ {{ iss.time_range }}
+                                    </button>
+                                    {% endif %}
+                                    <b>原稿：</b>「{{ iss.original }}」 → <b>初审听写：</b>「{{ iss.heard }}」
+                                    {% if iss.reason %}<span class="text-gray-500">（{{ iss.reason }}）</span>{% endif %}
+                                    {% if iss.verify_note %}<div class="text-slate-500 mt-0.5">🔎 {{ iss.verify_note }}</div>{% endif %}
+                                    {% if iss.suggestion and not is_subtle %}<div class="text-blue-700 mt-0.5">💡 建议：{{ iss.suggestion }}</div>{% endif %}
+                                </div>
+                            </div>
+                            {% endfor %}
+                        </div>
+
+                        <!-- ✂️ 按段精准重合成（仅当该页留存了多段 WAV 时显示，改哪段只重跑哪段，3-6秒） -->
+                        {% if s.segments and s.segments|length > 1 %}
+                        <details class="rounded-xl border border-indigo-100 bg-indigo-50/40 px-3 py-2">
+                            <summary class="cursor-pointer text-xs font-semibold text-indigo-700 select-none">
+                                ✂️ 按段精准重合成（共 {{ s.segments|length }} 段，改哪段只重跑哪段，约 3–6 秒）
+                            </summary>
+                            <div class="mt-2.5 space-y-2.5">
+                                {% for sg in s.segments %}
+                                <div class="p-2.5 rounded-lg bg-white border border-indigo-100 space-y-1.5">
+                                    <div class="flex items-center justify-between text-[11px] text-gray-500">
+                                        <span class="font-semibold text-indigo-700">第 {{ sg.seg_idx + 1 }} 段（约 {{ '%.1f'|format(sg.duration or 0) }}s）</span>
+                                        <button type="button" id="seg-btn-{{ s.page_num }}-{{ sg.seg_idx }}"
+                                                onclick="regenSegment({{ s.page_num }}, {{ sg.seg_idx }})"
+                                                class="px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700 transition">
+                                            ↻ 仅重合成第 {{ sg.seg_idx + 1 }} 段
+                                        </button>
+                                    </div>
+                                    <textarea id="seg-text-{{ s.page_num }}-{{ sg.seg_idx }}" rows="2"
+                                              class="w-full p-2 text-xs rounded-lg border border-gray-200 bg-gray-50 focus:bg-white focus:border-indigo-400 outline-none">{{ sg.text_tts or sg.text_display }}</textarea>
+                                </div>
+                                {% endfor %}
+                            </div>
+                        </details>
+                        {% endif %}
+
+                        <!-- 语音朗读稿微调 -->
+                        {% if s.notes_display or s.notes_tts %}
+                        <div class="space-y-1.5">
+                            <div class="flex items-center justify-between gap-2">
+                                <label class="text-xs font-semibold text-gray-600">语音朗读稿（可改同音字或加顿号微调发音，不影响硬字幕原文）</label>
+                                <button type="button" id="adopt-btn-{{ s.page_num }}"
+                                        data-suggest="{{ (s.audit or {}).get('suggested_tts_text', '') }}"
+                                        onclick="adoptSuggestion({{ s.page_num }})"
+                                        class="{% if not (s.audit or {}).get('suggested_tts_text') %}hidden{% endif %} px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-semibold hover:bg-blue-100">
+                                    ✨ 采纳 AI 改写建议
+                                </button>
+                            </div>
+                            <textarea id="tts-text-{{ s.page_num }}" rows="3"
+                                      class="w-full p-2.5 text-xs rounded-xl border border-gray-200 bg-gray-50 focus:bg-white focus:border-blue-400 focus:ring-1 focus:ring-blue-400 outline-none leading-relaxed">{{ s.notes_tts or s.notes_display }}</textarea>
+                            <div class="flex items-center justify-between gap-2">
+                                <span id="regen-msg-{{ s.page_num }}" class="text-xs text-gray-500"></span>
+                                <button type="button" id="regen-btn-{{ s.page_num }}" onclick="regenSlide({{ s.page_num }})"
+                                        class="px-3.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold transition">
+                                    ↻ 仅重合成该页语音
+                                </button>
+                            </div>
+                        </div>
+                        {% else %}
+                        <div class="text-xs text-gray-400">本页无讲稿（静音过渡页）</div>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </main>
+
+    <!-- 底部吸底确认栏 -->
+    <div class="fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur border-t border-gray-200 shadow-lg z-30">
+        <div class="max-w-5xl mx-auto px-4 sm:px-6 py-3.5 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div class="text-xs text-gray-600 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>总语音时长：<b id="sum-total-sec" class="text-gray-900">{{ dh_summary.total_seconds }}</b> 秒</span>
+                {% if state.video_mode == 'presenter' and dh_summary.dh_count > 0 %}
+                <span class="text-gray-300">|</span>
+                <span>🧑 数字人（{{ dh_summary.engine_label }}）：<b id="sum-dh-cnt" class="text-cyan-700">{{ dh_summary.dh_count }}</b> 页 · <b id="sum-dh-sec" class="text-cyan-700">{{ dh_summary.dh_seconds }}</b> 秒</span>
+                <span class="px-2 py-0.5 rounded-full bg-orange-50 text-orange-700 border border-orange-200 font-semibold">
+                    精确预计 $<span id="sum-usd">{{ '%.2f'|format(dh_summary.est_usd) }}</span>（约 ¥<span id="sum-rmb">{{ '%.1f'|format(dh_summary.est_rmb) }}</span>）
+                </span>
+                {% endif %}
+            </div>
+            <button type="button" id="confirm-btn" onclick="confirmAndGenerate()"
+                    class="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-blue-600 hover:from-emerald-700 hover:to-blue-700 text-white text-sm font-bold shadow-md transition shrink-0">
+                ✅ 确认语音无误，开始生成{% if state.video_mode == 'presenter' %}数字人并合成视频{% else %}视频{% endif %}
+            </button>
+        </div>
+    </div>
+
+    <!-- 后续合成实时进度弹窗 -->
+    <div id="resume-modal" class="fixed inset-0 bg-gray-900/80 hidden items-center justify-center z-50 backdrop-blur-sm">
+        <div class="bg-white rounded-3xl shadow-2xl p-8 max-w-md w-full mx-4 text-center space-y-4">
+            <div class="w-14 h-14 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center mx-auto">
+                <svg class="w-7 h-7 animate-spin" fill="none" viewBox="0 0 24 24">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+                </svg>
+            </div>
+            <h3 class="text-lg font-bold text-gray-900">正在复用审定语音合成最终视频</h3>
+            <p id="resume-detail" class="text-sm text-gray-600">正在初始化...</p>
+            <div class="w-full bg-gray-100 rounded-full h-2.5 overflow-hidden">
+                <div id="resume-bar" class="bg-blue-600 h-2.5 rounded-full transition-all duration-300" style="width: 10%"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const SESSION_ID = {{ session_id | tojson }};
+
+        function updateSummaryStats() {
+            let passCnt = 0, errCnt = 0, warnCnt = 0, unCnt = 0;
+            document.querySelectorAll('.slide-card').forEach(card => {
+                const st = card.dataset.status;
+                if (st === 'pass') passCnt++;
+                else if (st === 'error') errCnt++;
+                else if (st === 'warn') warnCnt++;
+                else unCnt++;
+            });
+            document.getElementById('stat-pass').textContent = `✅ 通过 ${passCnt}`;
+            const eEl = document.getElementById('stat-error');
+            if (eEl) eEl.textContent = `❌ 检出错读 ${errCnt}`;
+            document.getElementById('stat-warn').textContent = `🔍 轻微含糊 ${warnCnt}`;
+            const uEl = document.getElementById('stat-unchecked');
+            if (uEl) {
+                uEl.textContent = `⚪ 待人工听 ${unCnt}`;
+                uEl.classList.toggle('hidden', unCnt === 0);
+            }
+        }
+        updateSummaryStats();
+
+        // 筛选按钮（右侧「全部/异常/数字人」与左侧三个总览状态标签联动）
+        let currentFilter = 'all';
+        function applyFilter(f) {
+            currentFilter = f || 'all';
+            document.querySelectorAll('.filter-btn').forEach(b => {
+                const active = b.dataset.filter === currentFilter;
+                b.className = active
+                    ? 'filter-btn px-3 py-1.5 rounded-full bg-blue-600 text-white font-medium'
+                    : 'filter-btn px-3 py-1.5 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-50 font-medium';
+            });
+            document.querySelectorAll('.stat-filter-btn').forEach(b => {
+                const active = b.dataset.statFilter === currentFilter;
+                b.classList.toggle('ring-2', active);
+                b.classList.toggle('ring-offset-1', active);
+                b.classList.toggle('ring-blue-500', active);
+                b.classList.toggle('shadow-sm', active);
+            });
+            document.querySelectorAll('.slide-card').forEach(card => {
+                const st = card.dataset.status;
+                const isDh = card.dataset.dh === '1';
+                let show = true;
+                if (currentFilter === 'issue') show = (st === 'warn' || st === 'error');
+                else if (currentFilter === 'dh') show = isDh;
+                else if (currentFilter === 'pass' || currentFilter === 'error' || currentFilter === 'warn' || currentFilter === 'unchecked') {
+                    show = (st === currentFilter);
+                }
+                card.classList.toggle('hidden', !show);
+            });
+        }
+
+        document.querySelectorAll('.filter-btn').forEach(btn => {
+            btn.addEventListener('click', () => applyFilter(btn.dataset.filter));
+        });
+        document.querySelectorAll('.stat-filter-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const target = btn.dataset.statFilter;
+                applyFilter(currentFilter === target ? 'all' : target);
+            });
+        });
+
+        // 默认优先定位到「检出错读」页；若无检出错读页则展示全部页面，避免空白
+        const _hasErrorSlide = !!document.querySelector('.slide-card[data-status="error"]');
+        applyFilter(_hasErrorSlide ? 'error' : 'all');
+
+        function adoptSuggestion(pageNum) {
+            const btn = document.getElementById(`adopt-btn-${pageNum}`);
+            const ta = document.getElementById(`tts-text-${pageNum}`);
+            if (btn && ta && btn.dataset.suggest) {
+                ta.value = btn.dataset.suggest;
+                ta.focus();
+            }
+        }
+
+        function _esc(s) {
+            return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        }
+
+        function jumpAudio(pageNum, startSec) {
+            const audio = document.getElementById(`audio-${pageNum}`);
+            if (!audio) return;
+            const target = Math.max(0, Number(startSec || 0) - 0.5);
+            const seekAndPlay = () => {
+                try { audio.currentTime = target; } catch (_) {}
+                audio.play().catch(() => {});
+            };
+            if (audio.readyState >= 1) {
+                seekAndPlay();
+            } else {
+                audio.addEventListener('loadedmetadata', seekAndPlay, { once: true });
+                audio.load();
+            }
+        }
+
+        function _applySlideUpdate(pageNum, data) {
+            const audio = document.getElementById(`audio-${pageNum}`);
+            audio.src = data.audio_url;
+            audio.load();
+            const s = data.slide;
+            document.getElementById(`dur-badge-${pageNum}`).textContent = `${Number(s.duration || 0).toFixed(1)}s`;
+            const ta = document.getElementById(`tts-text-${pageNum}`);
+            if (ta && s.notes_tts) ta.value = s.notes_tts;
+
+            const audit = s.audit || {};
+            const st = audit.status || 'unchecked';
+            const card = document.querySelector(`.slide-card[data-page="${pageNum}"]`);
+            if (card) {
+                card.dataset.status = st;
+                card.classList.toggle('border-red-300', st === 'error');
+                card.classList.toggle('border-slate-300', st === 'warn');
+                card.classList.toggle('border-gray-200', st !== 'warn' && st !== 'error');
+            }
+            const badge = document.getElementById(`audit-badge-${pageNum}`);
+            if (st === 'pass') {
+                badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+                badge.textContent = '✅ 通过';
+            } else if (st === 'error') {
+                badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200';
+                badge.textContent = '❌ 检出错读';
+            } else if (st === 'warn') {
+                badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200';
+                badge.textContent = '🔍 轻微含糊';
+            } else {
+                badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-gray-100 text-gray-600 border border-gray-200';
+                badge.textContent = '⚪ 待人工听';
+            }
+            document.getElementById(`audit-summary-${pageNum}`).textContent = audit.summary || '';
+
+            const issuesBox = document.getElementById(`issues-box-${pageNum}`);
+            const issues = audit.issues || [];
+            if (issues.length) {
+                issuesBox.className = `p-3 rounded-xl ${st === 'error' ? 'bg-amber-50/80 border border-amber-200' : 'bg-slate-50/90 border border-slate-200'} space-y-2 text-xs`;
+                issuesBox.innerHTML = issues.map(iss => {
+                    const isSubtle = iss.tier === 'subtle';
+                    const cls = isSubtle ? 'bg-slate-200 text-slate-700' : (iss.type === 'mispronounce' ? 'bg-red-100 text-red-700' : (iss.type === 'missing' ? 'bg-orange-100 text-orange-700' : 'bg-amber-100 text-amber-800'));
+                    const lbl = isSubtle ? '轻微含糊' : (iss.type === 'mispronounce' ? '错读' : (iss.type === 'missing' ? '漏读' : '断句'));
+                    const btnCls = isSubtle ? 'bg-slate-600 hover:bg-slate-700' : 'bg-blue-600 hover:bg-blue-700';
+                    const tBtn = iss.time_range
+                        ? `<button type="button" onclick="jumpAudio(${pageNum}, ${Number(iss.start_sec || 0)})" class="inline-flex items-center gap-1 mr-1.5 px-1.5 py-0.5 rounded ${btnCls} text-white text-[10px] font-semibold transition tabular-nums">▶ ${_esc(iss.time_range)}</button>`
+                        : '';
+                    const vNote = iss.verify_note ? `<div class="text-slate-500 mt-0.5">🔎 ${_esc(iss.verify_note)}</div>` : '';
+                    const sug = (iss.suggestion && !isSubtle) ? `<div class="text-blue-700 mt-0.5">💡 建议：${_esc(iss.suggestion)}</div>` : '';
+                    return `<div class="flex items-start gap-2"><span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${cls}">${lbl}</span><div class="text-gray-700 leading-relaxed flex-1">${tBtn}<b>原稿：</b>「${_esc(iss.original)}」 → <b>初审听写：</b>「${_esc(iss.heard)}」${iss.reason ? `<span class="text-gray-500">（${_esc(iss.reason)}）</span>` : ''}${vNote}${sug}</div></div>`;
+                }).join('');
+            } else {
+                issuesBox.classList.add('hidden');
+                issuesBox.innerHTML = '';
+            }
+
+            const adoptBtn = document.getElementById(`adopt-btn-${pageNum}`);
+            if (adoptBtn) {
+                adoptBtn.dataset.suggest = audit.suggested_tts_text || '';
+                adoptBtn.classList.toggle('hidden', !audit.suggested_tts_text);
+            }
+
+            if (data.dh_summary) {
+                const ds = data.dh_summary;
+                const tEl = document.getElementById('sum-total-sec');
+                if (tEl) tEl.textContent = ds.total_seconds;
+                const dEl = document.getElementById('sum-dh-sec');
+                if (dEl) dEl.textContent = ds.dh_seconds;
+                const uEl = document.getElementById('sum-usd');
+                if (uEl) uEl.textContent = Number(ds.est_usd).toFixed(2);
+                const rEl = document.getElementById('sum-rmb');
+                if (rEl) rEl.textContent = Number(ds.est_rmb).toFixed(1);
+            }
+            updateSummaryStats();
+        }
+
+        function _loadingHtml(text) {
+            return `<span class="hourglass-anim mr-1">⏳</span><span>${_esc(text)}</span><span class="dots-anim"></span>`;
+        }
+
+        async function regenSegment(pageNum, segIdx) {
+            const btn = document.getElementById(`seg-btn-${pageNum}-${segIdx}`);
+            const ta = document.getElementById(`seg-text-${pageNum}-${segIdx}`);
+            const msg = document.getElementById(`regen-msg-${pageNum}`);
+            if (!ta || !ta.value.trim()) { alert('该段朗读稿不能为空'); return; }
+            const origBtnHtml = btn.innerHTML;
+            btn.disabled = true;
+            btn.classList.add('opacity-70', 'cursor-not-allowed');
+            btn.innerHTML = _loadingHtml('重合成中');
+            if (msg) msg.innerHTML = _loadingHtml(`正在仅重合成第 ${segIdx + 1} 段语音并自动重拼复检`);
+            try {
+                const fd = new FormData();
+                fd.append('page_num', String(pageNum));
+                fd.append('seg_idx', String(segIdx));
+                fd.append('seg_text', ta.value.trim());
+                const resp = await fetch(`/api/review/${SESSION_ID}/regen_segment`, { method: 'POST', body: fd });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data.error || '单段重合成失败');
+                _applySlideUpdate(pageNum, data);
+                if (msg) msg.textContent = `✅ 第 ${segIdx + 1} 段已重新合成并重拼完成，可直接试听`;
+            } catch (e) {
+                if (msg) msg.textContent = `❌ ${e.message}`;
+            } finally {
+                btn.disabled = false;
+                btn.classList.remove('opacity-70', 'cursor-not-allowed');
+                btn.innerHTML = origBtnHtml;
+            }
+        }
+
+        async function regenSlide(pageNum) {
+            const btn = document.getElementById(`regen-btn-${pageNum}`);
+            const msg = document.getElementById(`regen-msg-${pageNum}`);
+            const ta = document.getElementById(`tts-text-${pageNum}`);
+            if (!ta || !ta.value.trim()) {
+                alert('朗读稿不能为空');
+                return;
+            }
+            const origBtnHtml = btn.innerHTML;
+            btn.disabled = true;
+            btn.classList.add('opacity-70', 'cursor-not-allowed');
+            btn.innerHTML = _loadingHtml('重合成中');
+            msg.innerHTML = _loadingHtml('正在重新合成该页语音并由 AI 复检');
+
+            try {
+                const fd = new FormData();
+                fd.append('page_num', String(pageNum));
+                fd.append('tts_text', ta.value.trim());
+                const resp = await fetch(`/api/review/${SESSION_ID}/regen_slide`, { method: 'POST', body: fd });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data.error || '重合成失败');
+                _applySlideUpdate(pageNum, data);
+                msg.textContent = '✅ 已重新合成并完成复检，点击播放器即可试听';
+            } catch (e) {
+                msg.textContent = `❌ ${e.message}`;
+            } finally {
+                btn.disabled = false;
+                btn.classList.remove('opacity-70', 'cursor-not-allowed');
+                btn.innerHTML = origBtnHtml;
+            }
+        }
+
+        async function confirmAndGenerate() {
+            const btn = document.getElementById('confirm-btn');
+            btn.disabled = true;
+            btn.classList.add('opacity-50', 'cursor-not-allowed');
+            const modal = document.getElementById('resume-modal');
+            const detail = document.getElementById('resume-detail');
+            const bar = document.getElementById('resume-bar');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+
+            try {
+                const resp = await fetch(`/api/review/${SESSION_ID}/confirm`, { method: 'POST' });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data.error || '启动合成失败');
+
+                const es = new EventSource(`/api/progress/${SESSION_ID}`);
+                es.onmessage = (ev) => {
+                    const p = JSON.parse(ev.data);
+                    if (p.detail) detail.textContent = p.detail;
+                    let pct = 15;
+                    if (p.stage === 'dh_generate' && p.total) pct = 15 + Math.round((p.current / p.total) * 45);
+                    else if (p.stage === 'matting') pct = 65;
+                    else if (p.stage === 'render' && p.total) pct = 68 + Math.round((p.current / p.total) * 24);
+                    else if (p.stage === 'merge') pct = 95;
+                    else if (p.done) pct = 100;
+                    bar.style.width = `${Math.min(100, pct)}%`;
+
+                    if (p.done) {
+                        es.close();
+                        if (p.success && p.redirect) {
+                            window.location.href = p.redirect;
+                        } else {
+                            alert(p.detail || '视频合成失败');
+                            modal.classList.add('hidden');
+                            modal.classList.remove('flex');
+                            btn.disabled = false;
+                            btn.classList.remove('opacity-50', 'cursor-not-allowed');
+                        }
+                    }
+                };
+                es.onerror = () => {
+                    es.close();
+                    detail.textContent = '连接断开，请稍后在「我的视频」中查看结果';
+                };
+            } catch (e) {
+                alert(e.message);
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+                btn.disabled = false;
+                btn.classList.remove('opacity-50', 'cursor-not-allowed');
+            }
+        }
+    </script>
+</body>
+</html>

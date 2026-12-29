@@ -283,6 +283,7 @@ def cleanup_folder(folder):
 # 只用已有素材重跑"渲染+合成"即可。这里在清理临时目录前把必需素材留档。
 
 RECOMPOSE_DIR = os.path.join(BASE_DIR, 'static', 'outputs', 'recompose')
+REVIEW_DIR = os.path.join(BASE_DIR, 'static', 'outputs', 'review')
 
 
 def _save_recompose_manifest(session_id, output_video_path, slides_data,
@@ -1515,7 +1516,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                               dh_provider='echomimic', pip_layout=None, dh_engine=None, dh_expressiveness=None,
                               studio_bg="tech", enable_subtitles=False,
                               tts_speed=1.0, tts_style="default", tts_style_custom="",
-                              slide_pause=0.8, tts_provider=None):
+                              slide_pause=0.8, tts_provider=None,
+                              stop_after_tts_for_review=False, review_meta=None):
     total_slides = 0
     effective_provider = (tts_provider or TTS_PROVIDER).lower()
     try:
@@ -1936,6 +1938,22 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                             (disp_segs[s_idx], get_audio_duration(s_file))
                             for s_idx, s_file in segments_list
                         ]
+                        if stop_after_tts_for_review:
+                            rev_seg_dir = os.path.join(REVIEW_DIR, session_id, "audio")
+                            os.makedirs(rev_seg_dir, exist_ok=True)
+                            rev_segs = []
+                            for s_idx, s_file in segments_list:
+                                dst_s = os.path.join(rev_seg_dir, f"p{page_idx+1}_s{s_idx}.wav")
+                                if os.path.isfile(s_file):
+                                    shutil.copy2(s_file, dst_s)
+                                rev_segs.append({
+                                    "seg_idx": s_idx,
+                                    "audio": dst_s,
+                                    "text_display": disp_segs[s_idx],
+                                    "text_tts": _normalize_text_for_tts(disp_segs[s_idx]),
+                                    "duration": round(get_audio_duration(dst_s), 2),
+                                })
+                            slides_data[page_idx]["review_segments"] = rev_segs
                     target_file = slides_data[page_idx]["aud"]
                     temp_dir = os.path.dirname(target_file)
                     list_file = os.path.join(temp_dir, f"merge_p{page_idx}.txt")
@@ -1987,6 +2005,93 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
 
     tts_total_elapsed = _time.time() - tts_total_start
     print(f"[TIME] [TTS 总耗时] {tts_total_elapsed:.1f}s | {len(tts_items)} 页 | {num_servers} 实例并行 | 平均 {tts_total_elapsed/max(len(tts_items),1):.1f}s/页")
+
+    # ── 🆕 两段式「先审听语音」截断点：在此落盘审听素材 + 运行 AI 初审，暂不扣数字人费用 ──
+    if stop_after_tts_for_review:
+        rev_dir = os.path.join(REVIEW_DIR, session_id)
+        rev_img_dir = os.path.join(rev_dir, "images")
+        rev_aud_dir = os.path.join(rev_dir, "audio")
+        os.makedirs(rev_img_dir, exist_ok=True)
+        os.makedirs(rev_aud_dir, exist_ok=True)
+
+        review_slides = []
+        for idx, d in enumerate(slides_data):
+            pnum = idx + 1
+            dst_img = os.path.join(rev_img_dir, f"{pnum}.png")
+            dst_aud = os.path.join(rev_aud_dir, f"{pnum}.wav")
+            if os.path.isfile(d["img"]):
+                shutil.copy2(d["img"], dst_img)
+            if os.path.isfile(d["aud"]):
+                shutil.copy2(d["aud"], dst_aud)
+            dur = get_audio_duration(dst_aud) if os.path.isfile(dst_aud) else 0.0
+            rev_segs = d.get("review_segments")
+            if not rev_segs and os.path.isfile(dst_aud) and (d.get("notes") or d.get("notes_display")):
+                dst_s0 = os.path.join(rev_aud_dir, f"p{pnum}_s0.wav")
+                shutil.copy2(dst_aud, dst_s0)
+                rev_segs = [{
+                    "seg_idx": 0,
+                    "audio": dst_s0,
+                    "text_display": d.get("notes_display") or d.get("notes") or "",
+                    "text_tts": d.get("notes") or "",
+                    "duration": round(dur, 2),
+                }]
+            review_slides.append({
+                "page_num": pnum,
+                "image": dst_img,
+                "audio": dst_aud,
+                "duration": round(dur, 2),
+                "notes_display": d.get("notes_display") or d.get("notes") or "",
+                "notes_tts": d.get("notes") or "",
+                "segment_timings": d.get("segment_timings"),
+                "segments": rev_segs or [],
+                "is_dh": bool(video_mode == "presenter" and dh_pages and pnum in dh_pages),
+                "audit": {"status": "unchecked", "summary": "待质检", "asr_text": "", "issues": [], "suggested_tts_text": ""},
+            })
+
+        # 运行本地 AI 初审（paraformer + pypinyin 同音过滤 + 内网 gemma-4-moe）
+        update_progress(session_id, "audit", 0, len(review_slides), "AI 正在逐页初审语音发音与断句...")
+        try:
+            import audio_reviewer
+            def _on_audit(done_cnt, tot_cnt):
+                update_progress(session_id, "audit", done_cnt, tot_cnt, f"AI 已初审 {done_cnt}/{tot_cnt} 页语音...")
+            audit_map = await asyncio.to_thread(audio_reviewer.audit_all_slides, review_slides, None, _on_audit)
+            for s in review_slides:
+                if s["page_num"] in audit_map:
+                    s["audit"] = audit_map[s["page_num"]]
+        except Exception as e:
+            print(f"[WARN] [Review] AI 初审整体降级（可人工试听）: {e}")
+
+        state = {
+            "session_id": session_id,
+            "status": "reviewing",
+            "output_video_path": output_video_path,
+            "output_filename": os.path.basename(output_video_path),
+            "video_mode": video_mode,
+            "studio_bg": studio_bg,
+            "enable_subtitles": bool(enable_subtitles),
+            "slide_pause": slide_pause,
+            "tts_speed": tts_speed,
+            "tts_style": tts_style,
+            "tts_style_custom": tts_style_custom,
+            "tts_provider": effective_provider,
+            "voice_config": voice_name if isinstance(voice_name, dict) else {"voice_name": voice_name},
+            "dh_pages": dh_pages or [],
+            "digital_human_photo": digital_human_photo,
+            "pose_assignments": pose_assignments,
+            "pip_layout": pip_layout,
+            "dh_engine": dh_engine,
+            "dh_expressiveness": dh_expressiveness,
+            "review_meta": review_meta or {},
+            "slides": review_slides,
+            "created_at": _time.time(),
+        }
+        with open(os.path.join(rev_dir, "review_state.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+
+        cleanup_folder(temp_dir)
+        print(f"[OK] [Review] 审听素材与 AI 报告已就绪: {rev_dir} ({len(review_slides)} 页)")
+        update_progress(session_id, "done", 1, 1, "语音与 AI 初审完成，请进入审听工作台！", done=True, success=True)
+        return True
 
     # ── 阶段 3+4 (仅 presenter 模式)：数字人生成 + 视频抠图 ──
     dh_results = {}  # {page_idx: {"video_path": ..., "matte_path": ...}}
@@ -2220,4 +2325,440 @@ def run_generation(ppt_path, output_path, session_id, voice_name, video_mode="st
         print(f"[ERROR] 错误: {e}")
         update_progress(session_id, "error", done=True, success=False, detail=f"系统错误: {e}")
         cleanup_folder(temp_dir)
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 🆕 两段式「先审听语音 + AI 质检」：读取状态 / 单页重合成 / 确认继续出片
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def load_review_state(session_id: str) -> dict | None:
+    st_path = os.path.join(REVIEW_DIR, session_id, "review_state.json")
+    if not os.path.isfile(st_path):
+        return None
+    with open(st_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_review_state(session_id: str, state: dict):
+    st_path = os.path.join(REVIEW_DIR, session_id, "review_state.json")
+    os.makedirs(os.path.dirname(st_path), exist_ok=True)
+    with open(st_path, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+async def _regen_single_slide_async(session_id: str, page_num: int, new_tts_text: str,
+                                    tts_speed=None, tts_style=None, tts_style_custom=None) -> dict:
+    state = load_review_state(session_id)
+    if not state:
+        raise FileNotFoundError(f"未找到审听会话: {session_id}")
+
+    slide = next((s for s in state.get("slides", []) if int(s["page_num"]) == int(page_num)), None)
+    if not slide:
+        raise ValueError(f"页码不存在: {page_num}")
+
+    text_clean = _clean_slide_notes(new_tts_text or "")
+    if not text_clean:
+        raise ValueError("朗读稿不能为空")
+
+    eff_provider = (state.get("tts_provider") or TTS_PROVIDER).lower()
+    spd = float(tts_speed if tts_speed is not None else state.get("tts_speed", 1.0))
+    spd = max(0.5, min(2.0, spd))
+    sty = tts_style if tts_style is not None else state.get("tts_style", "default")
+    sty_custom = tts_style_custom if tts_style_custom is not None else state.get("tts_style_custom", "")
+    instruct = resolve_tts_instruct(sty, sty_custom)
+
+    vc = state.get("voice_config") or {}
+    real_voice_name = vc.get("voice_name", "中文女")
+    prompt_wav = vc.get("prompt_wav")
+    prompt_text = vc.get("prompt_text", "")
+    registered_spk_id = vc.get("registered_speaker_id")
+
+    aud_path = slide["audio"]
+    work_dir = os.path.join(REVIEW_DIR, session_id, "_regen_tmp")
+    os.makedirs(work_dir, exist_ok=True)
+    new_aud = os.path.join(work_dir, f"regen_p{page_num}.wav")
+    seg_timings = None
+
+    is_neural = isinstance(real_voice_name, str) and "Neural" in real_voice_name
+    if is_neural:
+        ok = await _generate_edge(text_clean, new_aud, real_voice_name, speed=spd)
+        if not ok:
+            raise RuntimeError("Edge TTS 单页重合成失败")
+    elif eff_provider == "dashscope":
+        voice_id = registered_spk_id or real_voice_name
+        if registered_spk_id and registered_spk_id.startswith("u"):
+            import db
+            mapped = db.get_dashscope_voice_id(registered_spk_id)
+            if mapped:
+                voice_id = mapped
+        segs = _split_long_text(text_clean, max_length=500)
+        if len(segs) == 1:
+            ok = await _generate_dashscope(segs[0], new_aud, voice_id, speed=spd, instruct_text=instruct)
+            if not ok:
+                raise RuntimeError("云端百炼单页重合成失败")
+        else:
+            seg_files = []
+            for i, st in enumerate(segs):
+                sf = os.path.join(work_dir, f"ds_p{page_num}_{i}.wav")
+                ok = await _generate_dashscope(st, sf, voice_id, speed=spd, instruct_text=instruct)
+                if not ok:
+                    raise RuntimeError(f"云端百炼分段 {i+1} 重合成失败")
+                seg_files.append(sf)
+            seg_timings = [(st, get_audio_duration(sf)) for st, sf in zip(segs, seg_files)]
+            lf = os.path.join(work_dir, f"ds_list_{page_num}.txt")
+            with open(lf, "w", encoding="utf-8") as f:
+                for sf in seg_files:
+                    f.write(f"file '{os.path.abspath(sf).replace(os.sep, '/')}'\n")
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lf, new_aud], check=True)
+    else:
+        urls = await _discover_cosyvoice_instances()
+        if not urls:
+            raise RuntimeError("未发现可用本地 CosyVoice 实例")
+        segs = _split_long_text(text_clean, max_length=200)
+        seg_files = []
+        for i, st in enumerate(segs):
+            sf = os.path.join(work_dir, f"cv_p{page_num}_{i}.wav")
+            ok = False
+            for u in urls:
+                try:
+                    ok = await _try_single_instance(
+                        st, sf, real_voice_name, prompt_wav, prompt_text,
+                        registered_spk_id, u, f"重合成-第{page_num}页段{i+1}",
+                        timeout=180, speed=spd, instruct_text=instruct,
+                    )
+                    if ok:
+                        break
+                except Exception:
+                    continue
+            if not ok:
+                raise RuntimeError(f"本地 CosyVoice 第 {page_num} 页段 {i+1} 重合成失败")
+            seg_files.append(sf)
+        if len(seg_files) == 1:
+            shutil.copy2(seg_files[0], new_aud)
+        else:
+            seg_timings = [(st, get_audio_duration(sf)) for st, sf in zip(segs, seg_files)]
+            lf = os.path.join(work_dir, f"cv_list_{page_num}.txt")
+            with open(lf, "w", encoding="utf-8") as f:
+                for sf in seg_files:
+                    f.write(f"file '{os.path.abspath(sf).replace(os.sep, '/')}'\n")
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lf, new_aud], check=True)
+
+    shutil.copy2(new_aud, aud_path)
+    cleanup_folder(work_dir)
+
+    slide["notes_tts"] = text_clean
+    slide["duration"] = round(get_audio_duration(aud_path), 2)
+    slide["segment_timings"] = seg_timings
+
+    # 单页重合成后立即自动复检该页发音
+    try:
+        import audio_reviewer
+        slide["audit"] = await asyncio.to_thread(
+            audio_reviewer.audit_slide_audio,
+            aud_path, slide.get("notes_display", ""), text_clean, None
+        )
+    except Exception as e:
+        slide["audit"] = {"status": "unchecked", "summary": f"复检暂不可用: {e}", "asr_text": "", "issues": [], "suggested_tts_text": ""}
+
+    save_review_state(session_id, state)
+    return slide
+
+
+def regenerate_single_slide_audio(session_id: str, page_num: int, new_tts_text: str,
+                                  tts_speed=None, tts_style=None, tts_style_custom=None) -> dict:
+    return asyncio.run(_regen_single_slide_async(session_id, page_num, new_tts_text, tts_speed, tts_style, tts_style_custom))
+
+
+async def _regen_single_segment_async(session_id: str, page_num: int, seg_idx: int, new_seg_text: str) -> dict:
+    """仅重新合成该页中的单个分段（3-6秒），并用 ffmpeg concat -c copy 秒级重拼整页音频。"""
+    state = load_review_state(session_id)
+    if not state:
+        raise FileNotFoundError(f"未找到审听会话: {session_id}")
+    slide = next((s for s in state.get("slides", []) if int(s["page_num"]) == int(page_num)), None)
+    if not slide:
+        raise ValueError(f"页码不存在: {page_num}")
+    segs = slide.get("segments") or []
+    target_seg = next((sg for sg in segs if int(sg["seg_idx"]) == int(seg_idx)), None)
+    if not target_seg:
+        raise ValueError(f"该页未留存分段 {seg_idx}，请使用整页重合成")
+
+    text_clean = _clean_slide_notes(new_seg_text or "")
+    if not text_clean:
+        raise ValueError("该段朗读稿不能为空")
+
+    eff_provider = (state.get("tts_provider") or TTS_PROVIDER).lower()
+    spd = max(0.5, min(2.0, float(state.get("tts_speed", 1.0) or 1.0)))
+    instruct = resolve_tts_instruct(state.get("tts_style", "default"), state.get("tts_style_custom", ""))
+    vc = state.get("voice_config") or {}
+    real_voice_name = vc.get("voice_name", "中文女")
+    prompt_wav = vc.get("prompt_wav")
+    prompt_text = vc.get("prompt_text", "")
+    registered_spk_id = vc.get("registered_speaker_id")
+
+    seg_aud_path = target_seg["audio"]
+    work_dir = os.path.join(REVIEW_DIR, session_id, "_regen_seg_tmp")
+    os.makedirs(work_dir, exist_ok=True)
+    new_seg_wav = os.path.join(work_dir, f"p{page_num}_s{seg_idx}.wav")
+
+    is_neural = isinstance(real_voice_name, str) and "Neural" in real_voice_name
+    if is_neural:
+        ok = await _generate_edge(text_clean, new_seg_wav, real_voice_name, speed=spd)
+        if not ok:
+            raise RuntimeError("Edge TTS 分段重合成失败")
+    elif eff_provider == "dashscope":
+        voice_id = registered_spk_id or real_voice_name
+        if registered_spk_id and registered_spk_id.startswith("u"):
+            import db
+            mapped = db.get_dashscope_voice_id(registered_spk_id)
+            if mapped:
+                voice_id = mapped
+        ok = await _generate_dashscope(text_clean, new_seg_wav, voice_id, speed=spd, instruct_text=instruct)
+        if not ok:
+            raise RuntimeError("云端百炼分段重合成失败")
+    else:
+        urls = await _discover_cosyvoice_instances()
+        if not urls:
+            raise RuntimeError("未发现可用本地 CosyVoice 实例")
+        ok = False
+        for u in urls:
+            try:
+                ok = await _try_single_instance(
+                    text_clean, new_seg_wav, real_voice_name, prompt_wav, prompt_text,
+                    registered_spk_id, u, f"单段重合成-P{page_num}S{seg_idx+1}",
+                    timeout=180, speed=spd, instruct_text=instruct,
+                )
+                if ok:
+                    break
+            except Exception:
+                continue
+        if not ok:
+            raise RuntimeError(f"本地 CosyVoice P{page_num} 段 {seg_idx+1} 重合成失败")
+
+    shutil.copy2(new_seg_wav, seg_aud_path)
+    target_seg["text_tts"] = text_clean
+    target_seg["duration"] = round(get_audio_duration(seg_aud_path), 2)
+
+    # 重新拼接整页 WAV（<0.1s）
+    segs_sorted = sorted(segs, key=lambda x: int(x["seg_idx"]))
+    page_aud = slide["audio"]
+    if len(segs_sorted) == 1:
+        shutil.copy2(segs_sorted[0]["audio"], page_aud)
+    else:
+        lf = os.path.join(work_dir, f"concat_p{page_num}.txt")
+        with open(lf, "w", encoding="utf-8") as f:
+            for sg in segs_sorted:
+                f.write(f"file '{os.path.abspath(sg['audio']).replace(os.sep, '/')}'\n")
+        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lf, page_aud], check=True)
+    cleanup_folder(work_dir)
+
+    slide["notes_tts"] = "".join(sg.get("text_tts", "") for sg in segs_sorted)
+    slide["duration"] = round(get_audio_duration(page_aud), 2)
+    slide["segment_timings"] = [(sg.get("text_display") or sg.get("text_tts") or "", float(sg.get("duration") or 0)) for sg in segs_sorted]
+
+    try:
+        import audio_reviewer
+        slide["audit"] = await asyncio.to_thread(
+            audio_reviewer.audit_slide_audio,
+            page_aud, slide.get("notes_display", ""), slide["notes_tts"], None
+        )
+    except Exception as e:
+        slide["audit"] = {"status": "unchecked", "summary": f"复检暂不可用: {e}", "asr_text": "", "issues": [], "suggested_tts_text": ""}
+
+    save_review_state(session_id, state)
+    return slide
+
+
+def regenerate_single_segment_audio(session_id: str, page_num: int, seg_idx: int, new_seg_text: str) -> dict:
+    return asyncio.run(_regen_single_segment_async(session_id, page_num, seg_idx, new_seg_text))
+
+
+async def resume_from_review_async(session_id: str) -> bool:
+    """复用审听通过的图片与音频，跳过 TTS，直接完成数字人生成、渲染、硬字幕、合并与留档。"""
+    state = load_review_state(session_id)
+    if not state:
+        update_progress(session_id, "error", done=True, success=False, detail="未找到审听任务状态")
+        return False
+
+    output_video_path = state["output_video_path"]
+    video_mode = state.get("video_mode", "studio")
+    studio_bg = state.get("studio_bg", "tech")
+    enable_subtitles = bool(state.get("enable_subtitles", False))
+    slide_pause = float(state.get("slide_pause", 0.8) or 0.0)
+    dh_pages = state.get("dh_pages") or []
+    digital_human_photo = state.get("digital_human_photo")
+    pose_assignments = state.get("pose_assignments")
+    pip_layout = state.get("pip_layout")
+    dh_engine = state.get("dh_engine")
+    dh_expressiveness = state.get("dh_expressiveness")
+
+    temp_dir = os.path.join(os.path.dirname(output_video_path), f"temp_resume_{session_id}")
+    vid_dir = os.path.join(temp_dir, "videos")
+    os.makedirs(vid_dir, exist_ok=True)
+
+    slides_data = []
+    for s in state.get("slides", []):
+        pnum = int(s["page_num"])
+        slides_data.append({
+            "img": s["image"],
+            "aud": s["audio"],
+            "vid": os.path.join(vid_dir, f"seg_{pnum}.mp4"),
+            "notes": s.get("notes_tts") or "",
+            "notes_display": s.get("notes_display") or "",
+            "segment_timings": s.get("segment_timings"),
+        })
+    total_slides = len(slides_data)
+
+    # ── 阶段 3+4 (仅 presenter 模式)：数字人生成 + 视频抠图 ──
+    dh_results = {}
+    if video_mode == "presenter" and dh_pages and digital_human_photo:
+        try:
+            from digital_human import auto_assign_poses, generate_matted_video
+            dh_audio_files = {}
+            for page_num in dh_pages:
+                page_idx = int(page_num) - 1
+                if 0 <= page_idx < len(slides_data) and os.path.exists(slides_data[page_idx]["aud"]):
+                    dh_audio_files[int(page_num)] = slides_data[page_idx]["aud"]
+            if dh_audio_files:
+                if not pose_assignments:
+                    pose_assignments = auto_assign_poses(list(dh_audio_files.keys()))
+                dh_output_dir = os.path.join(temp_dir, "digital_human")
+                os.makedirs(dh_output_dir, exist_ok=True)
+                dh_purpose_prefix = f"ppt2video:{session_id}:"
+                dh_total = len(dh_audio_files)
+                dh_done = 0
+                update_progress(session_id, "dh_generate", 0, dh_total, "正在生成数字人视频...")
+                for page_num, audio_path in dh_audio_files.items():
+                    page_idx = page_num - 1
+                    pose = (pose_assignments or {}).get(page_num) or (pose_assignments or {}).get(str(page_num)) or "neutral"
+                    page_output_dir = os.path.join(dh_output_dir, f"page_{page_num}")
+                    os.makedirs(page_output_dir, exist_ok=True)
+                    try:
+                        res = generate_matted_video(
+                            photo_path=digital_human_photo,
+                            audio_path=audio_path,
+                            output_dir=page_output_dir,
+                            pose=pose,
+                            purpose=f"{dh_purpose_prefix}page_{page_num}",
+                            engine=dh_engine or "",
+                            expressiveness=dh_expressiveness or "",
+                        )
+                        dh_results[page_idx] = res
+                    except Exception as e:
+                        print(f"[WARN] [Resume] 第{page_num}页数字人生成失败: {e}")
+                    dh_done += 1
+                    update_progress(session_id, "dh_generate", dh_done, dh_total,
+                                    f"已完成 {dh_done}/{dh_total} 页数字人生成")
+                update_progress(session_id, "matting", dh_total, dh_total, "数字人视频抠图完成")
+        except Exception as e:
+            print(f"[WARN] [Resume] 数字人阶段异常: {e}")
+
+    # ── 阶段 5：视频渲染 ──
+    render_done = 0
+    render_sem = asyncio.Semaphore(MAX_RENDER_CONCURRENT)
+
+    async def do_render(idx, d):
+        nonlocal render_done
+        async with render_sem:
+            if not os.path.exists(d["aud"]):
+                return None
+            is_circle_layout = (pip_layout or {}).get("style") == "circle"
+            dh_base_mode = "default" if is_circle_layout else "studio"
+            sub_layout_style = "default"
+            if video_mode == "presenter" and idx in dh_results:
+                sub_layout_style = "circle" if is_circle_layout else "studio"
+                try:
+                    from digital_human import composite_pip
+                    base_vid = d["vid"].replace(".mp4", "_base.mp4")
+                    await render_slide_video(d["img"], d["aud"], base_vid,
+                                             video_mode=dh_base_mode, studio_bg=studio_bg,
+                                             slide_pause=slide_pause)
+                    if os.path.exists(base_vid):
+                        composite_pip(
+                            ppt_image=None,
+                            avatar_video=dh_results[idx].get("video_path", ""),
+                            alpha_matte=dh_results[idx].get("matte_path", ""),
+                            audio_path=d["aud"],
+                            output_path=d["vid"],
+                            layout=pip_layout,
+                            base_video=base_vid,
+                            slide_pause=slide_pause,
+                        )
+                        if os.path.exists(base_vid):
+                            os.remove(base_vid)
+                        result = d["vid"] if os.path.exists(d["vid"]) else None
+                    else:
+                        result = None
+                except Exception as e:
+                    print(f"[WARN] [Resume] 第{idx+1}页数字人合成失败: {e}")
+                    result = await render_slide_video(d["img"], d["aud"], d["vid"],
+                                                      video_mode=dh_base_mode, studio_bg=studio_bg,
+                                                      slide_pause=slide_pause)
+            elif video_mode == "presenter" and dh_pages and (idx + 1) in dh_pages:
+                sub_layout_style = "studio" if dh_base_mode == "studio" else "default"
+                result = await render_slide_video(d["img"], d["aud"], d["vid"],
+                                                  video_mode=dh_base_mode, studio_bg=studio_bg,
+                                                  slide_pause=slide_pause)
+            elif video_mode == "presenter":
+                sub_layout_style = "default"
+                result = await render_slide_video(d["img"], d["aud"], d["vid"],
+                                                  video_mode="default", slide_pause=slide_pause)
+            else:
+                sub_layout_style = "studio" if video_mode == "studio" else "default"
+                result = await render_slide_video(d["img"], d["aud"], d["vid"],
+                                                  video_mode=video_mode, studio_bg=studio_bg,
+                                                  slide_pause=slide_pause)
+
+            if result and enable_subtitles and d.get("notes_display"):
+                await asyncio.to_thread(
+                    _apply_hard_subtitles,
+                    result, d["aud"], d["notes_display"], temp_dir, f"p{idx+1}",
+                    sub_layout_style,
+                    (pip_layout or {}).get("circle_position", "bottom_right"),
+                    d.get("segment_timings"),
+                )
+
+            render_done += 1
+            update_progress(session_id, "render", render_done, total_slides,
+                            f"已渲染 {render_done}/{total_slides} 页视频")
+            return result
+
+    update_progress(session_id, "render", 0, total_slides, "正在渲染视频片段...")
+    valid_vids = [v for v in await asyncio.gather(*[do_render(i, d) for i, d in enumerate(slides_data)]) if v]
+    if not valid_vids:
+        update_progress(session_id, "error", done=True, success=False, detail="视频渲染失败")
+        cleanup_folder(temp_dir)
+        return False
+
+    update_progress(session_id, "merge", 0, 1, "正在合并视频片段为最终文件...")
+    list_path = os.path.join(temp_dir, "list.txt")
+    with open(list_path, "w", encoding="utf-8") as f:
+        for v in valid_vids:
+            f.write(f"file '{os.path.abspath(v).replace(os.sep, '/')}'\n")
+    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", output_video_path])
+
+    try:
+        _save_recompose_manifest(session_id, output_video_path, slides_data,
+                                 dh_results or {}, dh_pages, video_mode, pip_layout,
+                                 studio_bg=studio_bg, enable_subtitles=enable_subtitles,
+                                 slide_pause=slide_pause)
+    except Exception as e:
+        print(f"[WARN] [Resume] 重合成素材保存失败: {e}")
+
+    cleanup_folder(temp_dir)
+    state["status"] = "completed"
+    save_review_state(session_id, state)
+    print(f"[OK] [Resume] 审听确认后成片完成: {output_video_path}")
+    update_progress(session_id, "done", 1, 1, "视频生成完成！", done=True, success=True)
+    return True
+
+
+def run_resume_review(session_id: str) -> bool:
+    update_progress(session_id, "init", 0, 0, "已确认语音，正在启动后续合成...")
+    try:
+        return bool(asyncio.run(resume_from_review_async(session_id)))
+    except Exception as e:
+        print(f"[ERROR] [Resume] 失败: {e}")
+        update_progress(session_id, "error", done=True, success=False, detail=f"系统错误: {e}")
         return False

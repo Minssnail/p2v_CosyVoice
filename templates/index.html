@@ -747,10 +747,32 @@
             </div>
             {% endif %}
 
+            <!-- 🆕 语音先审听开关（所有模式均支持；数字人模式默认开启，普通/演播室默认关闭） -->
+            <div class="mb-6">
+                <label class="flex items-center justify-between gap-4 p-4 rounded-xl border-2 border-gray-200 bg-white hover:border-emerald-300 cursor-pointer transition-all shadow-sm has-[:checked]:border-emerald-500 has-[:checked]:bg-emerald-50">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center text-lg shrink-0">
+                            🎧
+                        </div>
+                        <div>
+                            <div class="text-sm font-bold text-gray-800">先审听语音（AI 自动初审 + 人工复听），确认后再生成视频</div>
+                            <div class="text-xs text-gray-500 mt-0.5">先合成语音并由 AI 检出疑似错读/断句异常，支持单页微调重跑，确认无误后再生成数字人与成片</div>
+                        </div>
+                    </div>
+                    <div class="relative inline-flex items-center shrink-0">
+                        <input type="checkbox" id="review-audio-first" name="review_audio_first" value="1" class="sr-only peer">
+                        <div class="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:bg-emerald-600
+                                    after:content-[''] after:absolute after:top-[2px] after:left-[2px]
+                                    after:bg-white after:border after:border-gray-300 after:rounded-full
+                                    after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
+                    </div>
+                </label>
+            </div>
+
             <!-- 提交按钮 -->
             <button id="submit-btn" type="submit" class="w-full text-white bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 focus:ring-4 focus:ring-blue-300 font-bold rounded-xl text-lg px-5 py-4 text-center flex justify-center items-center shadow-lg transform transition hover:-translate-y-0.5">
                 <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
-                立即生成视频
+                <span id="submit-btn-text">立即生成视频</span>
             </button>
         </form>
     </div>
@@ -770,6 +792,25 @@
                     <svg id="progress-icon-error" class="w-8 h-8 hidden text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
                 </div>
                 <h2 id="progress-title" class="text-2xl font-bold text-gray-900">正在生成视频</h2>
+                <p id="progress-subtitle" class="text-xs text-gray-400 mt-1.5 hidden">暂不生成数字人与成片，完成后自动进入审听工作台</p>
+            </div>
+
+            <!-- 阶段指示器（先审听语音 3 阶段） -->
+            <div id="stages-review" class="items-center justify-between mb-6 px-4 hidden" style="display:none">
+                <div id="stage-r-parse" class="flex flex-col items-center">
+                    <div class="w-10 h-10 rounded-full bg-gray-200 text-gray-400 flex items-center justify-center text-sm font-bold transition-all duration-300">1</div>
+                    <span class="text-xs text-gray-400 mt-1">解析PPT</span>
+                </div>
+                <div class="flex-1 h-1 bg-gray-200 mx-2 rounded"><div id="line-r-1" class="h-full bg-blue-500 rounded transition-all duration-500" style="width:0%"></div></div>
+                <div id="stage-r-tts" class="flex flex-col items-center">
+                    <div class="w-10 h-10 rounded-full bg-gray-200 text-gray-400 flex items-center justify-center text-sm font-bold transition-all duration-300">2</div>
+                    <span class="text-xs text-gray-400 mt-1">合成语音</span>
+                </div>
+                <div class="flex-1 h-1 bg-gray-200 mx-2 rounded"><div id="line-r-2" class="h-full bg-blue-500 rounded transition-all duration-500" style="width:0%"></div></div>
+                <div id="stage-r-audit" class="flex flex-col items-center">
+                    <div class="w-10 h-10 rounded-full bg-gray-200 text-gray-400 flex items-center justify-center text-sm font-bold transition-all duration-300">3</div>
+                    <span class="text-xs text-gray-400 mt-1">AI初审</span>
+                </div>
             </div>
 
             <!-- 阶段指示器（标准 4 阶段） -->
@@ -913,14 +954,34 @@
             .forEach(r => r.addEventListener('change', syncStudioBgPicker));
         syncStudioBgPicker();
 
+        // ─── 语音先审听开关联动（数字人模式默认开启，普通/演播室默认关闭）───
+        let _reviewUserTouched = false;
+        const _reviewCheckbox = document.getElementById('review-audio-first');
+        const _submitBtnText = document.getElementById('submit-btn-text');
+        function _syncReviewBtnText() {
+            if (!_submitBtnText || !_reviewCheckbox) return;
+            _submitBtnText.textContent = _reviewCheckbox.checked
+                ? '生成语音并进入 AI 审听'
+                : '立即生成视频';
+        }
+        _reviewCheckbox?.addEventListener('change', () => {
+            _reviewUserTouched = true;
+            _syncReviewBtnText();
+        });
+
         // ─── 视频模式切换 ───
         document.querySelectorAll('input[name="video_mode"]').forEach(radio => {
             radio.addEventListener('change', (e) => {
                 _isPresenterMode = (e.target.value === 'presenter');
                 togglePresenterPanels(_isPresenterMode);
                 syncStudioBgPicker();
+                if (!_reviewUserTouched && _reviewCheckbox) {
+                    _reviewCheckbox.checked = _isPresenterMode;
+                    _syncReviewBtnText();
+                }
             });
         });
+        _syncReviewBtnText();
 
         function togglePresenterPanels(show) {
             if (!DH_ENABLED) return;
@@ -940,10 +1001,12 @@
         }
 
         // ─── 阶段映射 ───
+        let _isReviewMode = false;
         const STAGE_ORDER = ['parse', 'tts', 'render', 'merge', 'done'];
         const STAGE_ORDER_PRESENTER = ['parse', 'tts', 'dh_generate', 'matting', 'render', 'merge', 'done'];
+        const STAGE_ORDER_REVIEW = ['parse', 'tts', 'audit', 'done'];
         const STAGE_LABELS = {
-            'init': '初始化', 'parse': '解析PPT', 'tts': '语音合成',
+            'init': '初始化', 'parse': '解析PPT', 'tts': '语音合成', 'audit': 'AI初审',
             'dh_generate': '数字人生成', 'matting': '视频抠图',
             'render': '视频渲染', 'merge': '合并输出', 'done': '完成', 'error': '出错'
         };
@@ -968,7 +1031,13 @@
         }
 
         function updateStageLines(currentStage) {
-            if (_isPresenterMode && DH_ENABLED) {
+            if (_isReviewMode) {
+                const idx = STAGE_ORDER_REVIEW.indexOf(currentStage);
+                const l1 = document.getElementById('line-r-1');
+                const l2 = document.getElementById('line-r-2');
+                if (l1) l1.style.width = idx >= 1 ? '100%' : '0%';
+                if (l2) l2.style.width = idx >= 2 ? '100%' : '0%';
+            } else if (_isPresenterMode && DH_ENABLED) {
                 const idx = STAGE_ORDER_PRESENTER.indexOf(currentStage);
                 for (let i = 1; i <= 5; i++) {
                     const el = document.getElementById(`line-p-${i}`);
@@ -995,7 +1064,37 @@
 
             let overallPercent = 0;
 
-            if (_isPresenterMode && DH_ENABLED) {
+            if (_isReviewMode) {
+                // 先审听语音模式 3 阶段权重: 解析(10%) → 合成语音(70%) → AI初审(20%)
+                if (stage === 'init' || stage === 'waiting') {
+                    overallPercent = 0;
+                } else if (stage === 'parse') {
+                    overallPercent = total > 0 ? Math.round(10 * current / total) : 5;
+                } else if (stage === 'tts') {
+                    overallPercent = 10 + Math.round(70 * current / Math.max(total, 1));
+                } else if (stage === 'audit') {
+                    overallPercent = 80 + Math.round(18 * current / Math.max(total, 1));
+                } else if (stage === 'done') {
+                    overallPercent = 100;
+                }
+
+                const rStageIds = ['stage-r-parse', 'stage-r-tts', 'stage-r-audit'];
+                const rStageKeys = ['parse', 'tts', 'audit'];
+                const rCurrentIdx = rStageKeys.indexOf(stage);
+                rStageKeys.forEach((key, i) => {
+                    if (stage === 'error') {
+                        if (i === rCurrentIdx || (rCurrentIdx === -1 && i === 0)) setStageState(rStageIds[i], 'error');
+                        else if (i < rCurrentIdx) setStageState(rStageIds[i], 'done');
+                        else setStageState(rStageIds[i], 'pending');
+                    } else if (stage === 'done') {
+                        setStageState(rStageIds[i], 'done');
+                    } else {
+                        if (i < rCurrentIdx) setStageState(rStageIds[i], 'done');
+                        else if (i === rCurrentIdx) setStageState(rStageIds[i], 'active');
+                        else setStageState(rStageIds[i], 'pending');
+                    }
+                });
+            } else if (_isPresenterMode && DH_ENABLED) {
                 // Presenter 模式 6 阶段权重: 解析(5%) → TTS(25%) → 数字人生成(30%) → 视频抠图(10%) → 视频渲染(20%) → 合并(10%)
                 if (stage === 'init' || stage === 'waiting') {
                     overallPercent = 0;
@@ -1129,19 +1228,30 @@
 
                 const sessionId = result.session_id;
 
-                // 显示进度面板（根据模式选择阶段指示器）
+                // 显示进度面板（根据模式选择标题与阶段指示器）
+                _isReviewMode = Boolean(_reviewCheckbox && _reviewCheckbox.checked);
+                const pTitle = document.getElementById('progress-title');
+                const pSub = document.getElementById('progress-subtitle');
+                if (pTitle) pTitle.textContent = _isReviewMode ? '正在准备语音与 AI 初审' : '正在生成视频';
+                if (pSub) pSub.classList.toggle('hidden', !_isReviewMode);
+
                 document.getElementById('progress-panel').classList.remove('hidden');
                 document.getElementById('progress-panel').classList.add('flex');
-                if (DH_ENABLED && _isPresenterMode) {
-                    const stagesStd = document.getElementById('stages-standard');
-                    const stagesPre = document.getElementById('stages-presenter');
+                const stagesStd = document.getElementById('stages-standard');
+                const stagesPre = document.getElementById('stages-presenter');
+                const stagesRev = document.getElementById('stages-review');
+                if (_isReviewMode) {
                     if (stagesStd) stagesStd.style.display = 'none';
+                    if (stagesPre) stagesPre.style.display = 'none';
+                    if (stagesRev) { stagesRev.style.display = 'flex'; stagesRev.classList.remove('hidden'); }
+                } else if (DH_ENABLED && _isPresenterMode) {
+                    if (stagesStd) stagesStd.style.display = 'none';
+                    if (stagesRev) stagesRev.style.display = 'none';
                     if (stagesPre) { stagesPre.style.display = 'flex'; stagesPre.classList.remove('hidden'); }
                 } else {
-                    const stagesStd = document.getElementById('stages-standard');
-                    const stagesPre = document.getElementById('stages-presenter');
                     if (stagesStd) stagesStd.style.display = 'flex';
                     if (stagesPre) stagesPre.style.display = 'none';
+                    if (stagesRev) stagesRev.style.display = 'none';
                 }
 
                 // 开始 SSE 监听

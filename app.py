@@ -1176,7 +1176,10 @@ def index():
             except Exception as e:
                 print(f"[WARN] 写入视频资产记录失败 ({session_id}): {e}")
 
-            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 语音引擎: {req_tts_provider or TTS_PROVIDER} | 模式: {video_mode} | 背景: {studio_bg} | 硬字幕: {enable_subtitles} | 语速: {tts_speed}x | 语气: {tts_style_custom or tts_style} | 换页停顿: {slide_pause}s")
+            # 是否先审听语音（所有模式均支持；开启时跑完 TTS + AI 初审即暂停并跳转 /review/<session_id>）
+            review_audio_first = request.form.get('review_audio_first', '').strip().lower() in ('1', 'true', 'on', 'yes')
+
+            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 语音引擎: {req_tts_provider or TTS_PROVIDER} | 模式: {video_mode} | 背景: {studio_bg} | 硬字幕: {enable_subtitles} | 语速: {tts_speed}x | 语气: {tts_style_custom or tts_style} | 换页停顿: {slide_pause}s | 先审听: {review_audio_first}")
 
             def _run_task():
                 success = run_generation(upload_path, output_video_path, session_id, voice_config,
@@ -1185,8 +1188,19 @@ def index():
                                          tts_speed=tts_speed, tts_style=tts_style,
                                          tts_style_custom=tts_style_custom,
                                          slide_pause=slide_pause,
-                                         tts_provider=req_tts_provider, **dh_extra_kwargs)
+                                         tts_provider=req_tts_provider,
+                                         stop_after_tts_for_review=review_audio_first,
+                                         review_meta={'user_id': user_id, 'title': clean_ppt_title(file.filename), 'slide_count': slide_count},
+                                         **dh_extra_kwargs)
                 _tasks[session_id]["success"] = success
+                if review_audio_first:
+                    if not success:
+                        try:
+                            prog = get_progress(session_id) or {}
+                            db.fail_video_asset(session_id, prog.get("detail") or "语音准备失败")
+                        except Exception:
+                            pass
+                    return
                 try:
                     if success and os.path.isfile(output_video_path):
                         meta = extract_video_meta_and_thumb(output_video_path, OUTPUT_FOLDER, session_id)
@@ -1204,7 +1218,12 @@ def index():
                     print(f"[WARN] 更新视频资产状态失败 ({session_id}): {e}")
 
             t = threading.Thread(target=_run_task, daemon=True)
-            _tasks[session_id] = {"thread": t, "output": output_video_name, "success": None}
+            _tasks[session_id] = {
+                "thread": t,
+                "output": output_video_name,
+                "success": None,
+                "review_redirect": f"/review/{session_id}" if review_audio_first else None,
+            }
             t.start()
 
             return jsonify({"session_id": session_id})
@@ -1247,8 +1266,11 @@ def progress_stream(session_id):
             task = _tasks.get(session_id, {})
 
             if prog.get("done"):
-                if prog.get("success") and task.get("output"):
-                    prog["redirect"] = f"/preview/{task['output']}"
+                if prog.get("success"):
+                    if task.get("review_redirect"):
+                        prog["redirect"] = task["review_redirect"]
+                    elif task.get("output"):
+                        prog["redirect"] = f"/preview/{task['output']}"
                 yield f"data: {json.dumps(prog, ensure_ascii=False)}\n\n"
                 if prog.get("done"):
                     clear_progress(session_id)
@@ -1298,6 +1320,176 @@ def preview(filename):
 def download(filename):
     dl_name = sanitize_download_name(request.args.get('name', ''), filename)
     return send_from_directory(OUTPUT_FOLDER, filename, as_attachment=True, download_name=dl_name)
+
+
+# ─── 🆕 语音审听与 AI 质检工作台路由 ───
+
+def _calc_review_dh_summary(state: dict) -> dict:
+    """根据审听页真实音频时长计算精确数字人时长与预估费用。"""
+    slides = state.get("slides") or []
+    dh_slides = [s for s in slides if s.get("is_dh")]
+    dh_sec = round(sum(float(s.get("duration") or 0.0) for s in dh_slides), 1)
+    total_sec = round(sum(float(s.get("duration") or 0.0) for s in slides), 1)
+    engine_key = state.get("dh_engine") or ""
+    usd_per_sec = 0.0371
+    engine_label = "Avatar IV"
+    try:
+        from heygen.pose_map import ENGINES
+        if not engine_key:
+            from config_local import HEYGEN_CONFIG
+            engine_key = HEYGEN_CONFIG.get("default_engine", "avatar_iv")
+        einfo = ENGINES.get(engine_key) or ENGINES.get("avatar_iv") or {}
+        usd_per_sec = float(einfo.get("usd_per_sec", 0.0371))
+        engine_label = einfo.get("label", engine_key)
+    except Exception:
+        pass
+    est_usd = round(dh_sec * usd_per_sec, 2)
+    est_rmb = round(est_usd * 7.2, 1)
+    return {
+        "dh_count": len(dh_slides),
+        "dh_seconds": dh_sec,
+        "total_seconds": total_sec,
+        "engine_label": engine_label,
+        "est_usd": est_usd,
+        "est_rmb": est_rmb,
+    }
+
+
+@app.route('/review/<session_id>')
+@login_required
+def review_page(session_id):
+    from ppt2video_engine import load_review_state
+    state = load_review_state(session_id)
+    if not state:
+        return "未找到该任务的审听记录（可能已过期或不存在）", 404
+    meta = state.get("review_meta") or {}
+    if meta.get("user_id") and meta.get("user_id") != session.get("user_id"):
+        return "无权访问该审听任务", 403
+    dh_summary = _calc_review_dh_summary(state)
+    return render_template(
+        'review.html',
+        session_id=session_id,
+        state=state,
+        dh_summary=dh_summary,
+        digital_human_enabled=DIGITAL_HUMAN_ENABLED,
+    )
+
+
+@app.route('/static/review/<session_id>/<path:subpath>')
+@login_required
+def review_static(session_id, subpath):
+    from ppt2video_engine import REVIEW_DIR, load_review_state
+    state = load_review_state(session_id)
+    if not state:
+        return "Not Found", 404
+    meta = state.get("review_meta") or {}
+    if meta.get("user_id") and meta.get("user_id") != session.get("user_id"):
+        return "Forbidden", 403
+    return send_from_directory(os.path.join(REVIEW_DIR, session_id), subpath)
+
+
+@app.route('/api/review/<session_id>/regen_slide', methods=['POST'])
+@login_required
+def api_review_regen_slide(session_id):
+    from ppt2video_engine import load_review_state, regenerate_single_slide_audio
+    state = load_review_state(session_id)
+    if not state:
+        return jsonify({"error": "审听会话不存在"}), 404
+    meta = state.get("review_meta") or {}
+    if meta.get("user_id") and meta.get("user_id") != session.get("user_id"):
+        return jsonify({"error": "无权操作"}), 403
+
+    page_num = request.form.get("page_num", type=int)
+    new_tts_text = (request.form.get("tts_text") or "").strip()
+    if not page_num or not new_tts_text:
+        return jsonify({"error": "缺少页码或朗读稿文本"}), 400
+
+    try:
+        updated_slide = regenerate_single_slide_audio(session_id, page_num, new_tts_text)
+        fresh_state = load_review_state(session_id) or state
+        dh_summary = _calc_review_dh_summary(fresh_state)
+        return jsonify({
+            "ok": True,
+            "slide": updated_slide,
+            "audio_url": f"/static/review/{session_id}/audio/{page_num}.wav?t={int(time.time() * 1000)}",
+            "dh_summary": dh_summary,
+        })
+    except Exception as e:
+        print(f"[ERROR] [Review] 单页重合成失败 ({session_id} P{page_num}): {e}")
+        return jsonify({"error": f"单页语音重合成失败: {e}"}), 500
+
+
+@app.route('/api/review/<session_id>/regen_segment', methods=['POST'])
+@login_required
+def api_review_regen_segment(session_id):
+    """仅重新合成该页中的某一小段语音（3-6秒），并自动重拼整页 WAV 与 AI 复检。"""
+    from ppt2video_engine import load_review_state, regenerate_single_segment_audio
+    state = load_review_state(session_id)
+    if not state:
+        return jsonify({"error": "审听会话不存在"}), 404
+    meta = state.get("review_meta") or {}
+    if meta.get("user_id") and meta.get("user_id") != session.get("user_id"):
+        return jsonify({"error": "无权操作"}), 403
+
+    page_num = request.form.get("page_num", type=int)
+    seg_idx = request.form.get("seg_idx", type=int)
+    new_seg_text = (request.form.get("seg_text") or "").strip()
+    if page_num is None or seg_idx is None or not new_seg_text:
+        return jsonify({"error": "缺少页码、段号或该段朗读稿"}), 400
+
+    try:
+        updated_slide = regenerate_single_segment_audio(session_id, page_num, seg_idx, new_seg_text)
+        fresh_state = load_review_state(session_id) or state
+        dh_summary = _calc_review_dh_summary(fresh_state)
+        return jsonify({
+            "ok": True,
+            "slide": updated_slide,
+            "audio_url": f"/static/review/{session_id}/audio/{page_num}.wav?t={int(time.time() * 1000)}",
+            "dh_summary": dh_summary,
+        })
+    except Exception as e:
+        print(f"[ERROR] [Review] 单段重合成失败 ({session_id} P{page_num} S{seg_idx}): {e}")
+        return jsonify({"error": f"单段语音重合成失败: {e}"}), 500
+
+
+@app.route('/api/review/<session_id>/confirm', methods=['POST'])
+@login_required
+def api_review_confirm(session_id):
+    from ppt2video_engine import load_review_state, run_resume_review
+    state = load_review_state(session_id)
+    if not state:
+        return jsonify({"error": "审听会话不存在"}), 404
+    meta = state.get("review_meta") or {}
+    if meta.get("user_id") and meta.get("user_id") != session.get("user_id"):
+        return jsonify({"error": "无权操作"}), 403
+
+    output_video_name = state.get("output_filename") or f"{session_id}_output.mp4"
+    output_video_path = state.get("output_video_path") or os.path.join(OUTPUT_FOLDER, output_video_name)
+    slide_count = meta.get("slide_count") or len(state.get("slides") or [])
+
+    def _run_resume():
+        success = run_resume_review(session_id)
+        _tasks[session_id]["success"] = success
+        try:
+            if success and os.path.isfile(output_video_path):
+                vmeta = extract_video_meta_and_thumb(output_video_path, OUTPUT_FOLDER, session_id)
+                db.complete_video_asset(
+                    session_id=session_id,
+                    duration=vmeta["duration"],
+                    file_size=vmeta["file_size"],
+                    thumbnail_path=vmeta["thumbnail_path"],
+                    slide_count=slide_count or None,
+                )
+            else:
+                prog = get_progress(session_id) or {}
+                db.fail_video_asset(session_id, prog.get("detail") or "视频合成失败")
+        except Exception as e:
+            print(f"[WARN] [Review] 更新视频资产状态失败 ({session_id}): {e}")
+
+    t = threading.Thread(target=_run_resume, daemon=True)
+    _tasks[session_id] = {"thread": t, "output": output_video_name, "success": None, "review_redirect": None}
+    t.start()
+    return jsonify({"session_id": session_id})
 
 
 @app.route('/api/recompose', methods=['POST'])
