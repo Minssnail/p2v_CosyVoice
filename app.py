@@ -905,6 +905,9 @@ def index():
                 slide_pause = 0.8
             slide_pause = round(max(0.0, min(3.0, slide_pause)), 2)
 
+            from ppt2video_engine import TRANSITION_PRESETS, normalize_transition
+            transition = normalize_transition(request.form.get('transition', 'fade'))
+
             # 5003 运行时本地/云端语音切换（5001/5002 忽略该字段，恒走全局 TTS_PROVIDER）
             req_tts_provider = None
             if ALLOW_TTS_PROVIDER_SWITCH:
@@ -1112,6 +1115,7 @@ def index():
                 'tts_speed': tts_speed,
                 'tts_style': style_label,
                 'slide_pause': slide_pause,
+                'transition': transition,
                 'enable_subtitles': bool(enable_subtitles),
                 'video_mode': video_mode,
             }
@@ -1178,7 +1182,7 @@ def index():
             # 是否先审听语音（所有模式均支持；开启时跑完 TTS + AI 初审即暂停并跳转 /review/<session_id>）
             review_audio_first = request.form.get('review_audio_first', '').strip().lower() in ('1', 'true', 'on', 'yes')
 
-            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 语音引擎: {req_tts_provider or TTS_PROVIDER} | 模式: {video_mode} | 背景: {studio_bg} | 硬字幕: {enable_subtitles} | 语速: {tts_speed}x | 语气: {tts_style_custom or tts_style} | 换页停顿: {slide_pause}s | 先审听: {review_audio_first}")
+            print(f"\n[VIDEO] [Web] 用户: {session.get('display_name')} | 任务: {safe_filename} | 音色: {selected_voice} | 语音引擎: {req_tts_provider or TTS_PROVIDER} | 模式: {video_mode} | 背景: {studio_bg} | 硬字幕: {enable_subtitles} | 语速: {tts_speed}x | 语气: {tts_style_custom or tts_style} | 换页停顿: {slide_pause}s | 画面切换: {transition} | 先审听: {review_audio_first}")
 
             def _run_task():
                 success = run_generation(upload_path, output_video_path, session_id, voice_config,
@@ -1187,6 +1191,7 @@ def index():
                                          tts_speed=tts_speed, tts_style=tts_style,
                                          tts_style_custom=tts_style_custom,
                                          slide_pause=slide_pause,
+                                         transition=transition,
                                          tts_provider=req_tts_provider,
                                          stop_after_tts_for_review=review_audio_first,
                                          review_meta={'user_id': user_id, 'title': clean_ppt_title(file.filename), 'slide_count': slide_count},
@@ -1243,13 +1248,14 @@ def index():
         except Exception as e:
             print(f"[WARN] 读取数字人模型清单失败: {e}")
 
-    from ppt2video_engine import STUDIO_BG_PRESETS, TTS_STYLE_PRESETS
+    from ppt2video_engine import STUDIO_BG_PRESETS, TTS_STYLE_PRESETS, TRANSITION_PRESETS
     return render_template('index.html', user=user, voices=voices,
                            digital_humans=digital_humans,
                            dh_engines=dh_engines,
                            dh_default_engine=dh_default_engine,
                            studio_bg_presets=STUDIO_BG_PRESETS,
                            tts_style_presets=TTS_STYLE_PRESETS,
+                           transition_presets=TRANSITION_PRESETS,
                            allow_tts_switch=ALLOW_TTS_PROVIDER_SWITCH,
                            default_tts_provider='cosyvoice',
                            dashscope_model=DASHSCOPE_MODEL,
@@ -1309,9 +1315,10 @@ def api_list_videos():
 @app.route('/preview/<filename>')
 @login_required
 def preview(filename):
-    from ppt2video_engine import STUDIO_BG_PRESETS
+    from ppt2video_engine import STUDIO_BG_PRESETS, TRANSITION_PRESETS
     return render_template('preview.html', filename=filename,
                            studio_bg_presets=STUDIO_BG_PRESETS,
+                           transition_presets=TRANSITION_PRESETS,
                            digital_human_enabled=DIGITAL_HUMAN_ENABLED)
 
 @app.route('/download/<filename>')
@@ -1511,7 +1518,7 @@ def api_recompose():
         return jsonify({'error': '缺少 session_id'}), 400
 
     from digital_human import DH_PIP_LAYOUT, CIRCLE_POSITIONS, CIRCLE_BG_PRESETS
-    from ppt2video_engine import recompose_with_layout, STUDIO_BG_PRESETS
+    from ppt2video_engine import recompose_with_layout, STUDIO_BG_PRESETS, TRANSITION_PRESETS
 
     layout_style = (request.form.get('layout_style') or 'studio').strip()
     if layout_style not in ('studio', 'circle', 'general'):
@@ -1533,6 +1540,10 @@ def api_recompose():
             slide_pause = round(max(0.0, min(3.0, float(pause_raw))), 2)
         except (TypeError, ValueError):
             slide_pause = None
+
+    # 画面切换方式：前端显式传参则覆盖，未传时保持原任务设置
+    trans_raw = (request.form.get('transition') or '').strip().lower()
+    transition = trans_raw if trans_raw in TRANSITION_PRESETS else None
 
     studio_bg = None
     layout = None
@@ -1591,11 +1602,17 @@ def api_recompose():
         log_desc = f"{log_desc}, sub=True"
     elif enable_subtitles is False:
         log_desc = f"{log_desc}, sub=False"
+    if transition and transition != 'fade' and transition in TRANSITION_PRESETS:
+        title_suffix = f"{title_suffix}·{TRANSITION_PRESETS[transition]['label']}"
+        log_desc = f"{log_desc}, transition={transition}"
+    elif transition == 'fade':
+        log_desc = f"{log_desc}, transition=fade"
 
     try:
         out_name = recompose_with_layout(session_id, layout, studio_bg=studio_bg,
                                          enable_subtitles=enable_subtitles,
-                                         slide_pause=slide_pause)
+                                         slide_pause=slide_pause,
+                                         transition=transition)
     except FileNotFoundError as e:
         return jsonify({'error': str(e), 'code': 'assets_unavailable'}), 404
     except Exception as e:
@@ -1616,6 +1633,8 @@ def api_recompose():
                 recomp_params = {}
         if slide_pause is not None:
             recomp_params['slide_pause'] = slide_pause
+        if transition is not None:
+            recomp_params['transition'] = transition
         if enable_subtitles is not None:
             recomp_params['enable_subtitles'] = bool(enable_subtitles)
         if studio_bg:
@@ -1686,6 +1705,7 @@ def api_recompose_available(session_id):
             'current_studio_bg': m.get('studio_bg', 'tech'),
             'current_enable_subtitles': bool(m.get('enable_subtitles', False)),
             'current_slide_pause': float(m.get('slide_pause', 0.8) if m.get('slide_pause') is not None else 0.8),
+            'current_transition': m.get('transition', 'fade'),
             'has_subtitle_notes': has_notes,
             'current_circle_position': pl.get('circle_position', 'bottom_right'),
             'current_circle_bg': pl.get('circle_bg', 'soft_blue'),

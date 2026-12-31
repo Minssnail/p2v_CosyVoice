@@ -20,12 +20,17 @@
             </div>
         </div>
 
-        <!-- Video Player -->
-        <div class="aspect-w-16 aspect-h-9 bg-black rounded-xl overflow-hidden mb-6 shadow-lg">
-            <video id="result-video" controls class="w-full h-full" poster="">
+        <!-- Video Player（src 直接挂在 video 上兼容校外 WebVPN URL 改写，并配合 faststart 实现边下边播） -->
+        <div class="aspect-w-16 aspect-h-9 bg-black rounded-xl overflow-hidden mb-3 shadow-lg">
+            <video id="result-video" controls preload="metadata" playsinline
+                   src="{{ url_for('static', filename='outputs/' + filename) }}"
+                   class="w-full h-full" poster="">
                 <source id="result-source" src="{{ url_for('static', filename='outputs/' + filename) }}" type="video/mp4">
                 您的浏览器不支持视频标签。
             </video>
+        </div>
+        <div id="video-vpn-tip" class="hidden mb-5 px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+            ⚠️ 当前网络（如校外 WebVPN）暂不支持在线流式预览，视频已生成成功，请直接点击右下角 <b>「下载视频」</b> 至本地播放。
         </div>
 
         <!-- 🆕 零费用重合成面板（所有留有素材的任务均支持调整换页停顿、硬字幕、演播室背景与数字人版式） -->
@@ -49,6 +54,23 @@
                         <button type="button" data-pause="0.8" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">0.8s 从容</button>
                         <button type="button" data-pause="1.2" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">1.2s 舒缓</button>
                         <button type="button" data-pause="1.8" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">1.8s 留白</button>
+                    </div>
+                </div>
+
+                <div>
+                    <div class="text-xs font-semibold text-gray-600 mb-1.5">画面切换方式</div>
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {% if transition_presets %}
+                        {% for tkey, tinfo in transition_presets.items() %}
+                        <button type="button" data-trans="{{ tkey }}"
+                                class="rc-trans-btn px-2.5 py-1.5 rounded-lg border-2 {% if tkey == 'fade' %}border-blue-500 bg-blue-50 text-blue-700{% else %}border-gray-200 bg-white text-gray-700 hover:border-blue-300{% endif %} text-xs font-semibold transition">
+                            {{ tinfo.icon }} {{ tinfo.label }}
+                        </button>
+                        {% endfor %}
+                        {% else %}
+                        <button type="button" data-trans="fade" class="rc-trans-btn px-3 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">🌫️ 渐入渐出</button>
+                        <button type="button" data-trans="slide" class="rc-trans-btn px-3 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300">⬅️ 滑入滑出</button>
+                        {% endif %}
                     </div>
                 </div>
 
@@ -252,11 +274,19 @@
         const RAT_IDLE    = 'ratio-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 text-gray-700 transition text-center';
         const PAUSE_ACTIVE = 'rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
         const PAUSE_IDLE   = 'rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300';
+        const TRANS_ACTIVE = 'rc-trans-btn px-3 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
+        const TRANS_IDLE   = 'rc-trans-btn px-3 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300';
+        _rcState.transition = 'fade';
 
         document.querySelectorAll('.rc-pause-btn').forEach(b =>
             b.addEventListener('click', () => {
                 _rcState.pause = b.dataset.pause;
                 _syncGroup('.rc-pause-btn', 'pause', _rcState.pause, PAUSE_ACTIVE, PAUSE_IDLE);
+            }));
+        document.querySelectorAll('.rc-trans-btn').forEach(b =>
+            b.addEventListener('click', () => {
+                _rcState.transition = b.dataset.trans;
+                _syncGroup('.rc-trans-btn', 'trans', _rcState.transition, TRANS_ACTIVE, TRANS_IDLE);
             }));
 
         document.querySelectorAll('.recomp-style-btn').forEach(b =>
@@ -302,6 +332,10 @@
                         );
                         _rcState.pause = nearestP;
                         _syncGroup('.rc-pause-btn', 'pause', _rcState.pause, PAUSE_ACTIVE, PAUSE_IDLE);
+                    }
+                    if (d.current_transition) {
+                        _rcState.transition = d.current_transition;
+                        _syncGroup('.rc-trans-btn', 'trans', _rcState.transition, TRANS_ACTIVE, TRANS_IDLE);
                     }
                     if (d.current_studio_bg) {
                         _rcState.studioBg = d.current_studio_bg;
@@ -360,7 +394,12 @@
                 if (!resp.ok) throw new Error(data.error || '重合成失败');
 
                 const video = document.getElementById('result-video');
-                document.getElementById('result-source').src = data.url + '?t=' + Date.now();
+                const newUrl = data.url + '?t=' + Date.now();
+                video.src = newUrl;
+                const srcEl = document.getElementById('result-source');
+                if (srcEl) srcEl.src = newUrl;
+                const vpnTip = document.getElementById('video-vpn-tip');
+                if (vpnTip) vpnTip.classList.add('hidden');
                 video.load();
                 document.getElementById('download-link').href = '/download/' + data.filename;
                 status.innerHTML = `✅ 已重新合成：<code class="text-xs">${data.filename}</code>（原视频仍保留，已同步到「我的视频」）`;
@@ -373,6 +412,7 @@
 
         function _appendCommonRecomp(fd) {
             fd.append('slide_pause', _rcState.pause);
+            fd.append('transition', _rcState.transition || 'fade');
             if (subWrap && !subWrap.classList.contains('hidden') && subCheck) {
                 fd.append('enable_subtitles', subCheck.checked ? '1' : '0');
             }
@@ -409,6 +449,15 @@
             _appendCommonRecomp(fd);
             _doRecompose(fd);
         });
+
+        // 校外 WebVPN 在线流媒体受限时自动给出下载提示
+        (function () {
+            const v = document.getElementById('result-video');
+            const tip = document.getElementById('video-vpn-tip');
+            if (!v || !tip) return;
+            v.addEventListener('error', () => tip.classList.remove('hidden'));
+            v.addEventListener('loadedmetadata', () => tip.classList.add('hidden'));
+        })();
     </script>
 
     {% include '_history_drawer.html' %}

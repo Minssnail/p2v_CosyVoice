@@ -468,6 +468,54 @@
 
                 </div>
 
+                <!-- 🆕 画面切换折叠栏（归属第 3 部分「选择视频模式」，默认折叠，全模式通用，支持生成后零费用切换） -->
+                {% if transition_presets %}
+                <details id="transition-picker" class="mt-4 rounded-xl bg-gray-50 border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer select-none list-none hover:bg-gray-100/70 rounded-xl transition">
+                        <div class="flex items-center gap-2 min-w-0">
+                            <span class="text-sm font-semibold text-gray-700">🎞️ 画面切换</span>
+                            <span class="text-xs text-gray-400 hidden sm:inline">演播室模式仅大屏框内切换，生成后可零费用修改</span>
+                        </div>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="transition-summary" class="text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">🌫️ 渐入渐出</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                            </svg>
+                        </div>
+                    </summary>
+                    <div class="px-4 pb-4 pt-3 border-t border-gray-200">
+                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                            {% for tkey, tinfo in transition_presets.items() %}
+                            <label class="cursor-pointer">
+                                <input type="radio" name="transition" value="{{ tkey }}"
+                                       data-label="{{ tinfo.icon }} {{ tinfo.label }}"
+                                       class="peer sr-only" {% if tkey == 'fade' %}checked{% endif %}>
+                                <div class="px-3 py-2.5 rounded-lg border-2 border-gray-200 bg-white hover:border-indigo-300
+                                            peer-checked:border-indigo-500 peer-checked:bg-indigo-50 transition-all h-full">
+                                    <div class="flex items-center gap-1.5">
+                                        <span class="text-base leading-none">{{ tinfo.icon }}</span>
+                                        <span class="text-xs font-bold text-gray-800">{{ tinfo.label }}</span>
+                                    </div>
+                                    <div class="text-[10px] text-gray-400 mt-1 leading-tight">{{ tinfo.desc }}</div>
+                                </div>
+                            </label>
+                            {% endfor %}
+                        </div>
+                    </div>
+                </details>
+                <script>
+                    (function () {
+                        const sumEl = document.getElementById('transition-summary');
+                        function syncTransSummary() {
+                            const sel = document.querySelector('input[name="transition"]:checked');
+                            if (sumEl && sel && sel.dataset.label) sumEl.textContent = sel.dataset.label;
+                        }
+                        document.querySelectorAll('input[name="transition"]').forEach(r => r.addEventListener('change', syncTransSummary));
+                        syncTransSummary();
+                    })();
+                </script>
+                {% endif %}
+
                 {% if digital_human_enabled %}
                 <!-- 🆕 数字人版式折叠栏（仅 presenter 模式显示，默认折叠，含版式与尺寸/位置明细参数） -->
                 <details id="dh-layout-wrapper" class="mt-4 hidden rounded-xl bg-gray-50 border border-gray-200 group">

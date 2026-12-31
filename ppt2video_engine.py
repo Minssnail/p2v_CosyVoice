@@ -207,6 +207,23 @@ STUDIO_BG_PRESETS = {
     "party":      {"label": "党建思政", "desc": "思政课 / 党建专题 / 宣讲", "file": "bg_party.png"},
 }
 
+# 画面切换方式预设（演播室与数字人半身模式下严格仅在大屏框内切换，背景与数字人不动）
+TRANSITION_PRESETS = {
+    "fade":      {"label": "渐入渐出", "icon": "🌫️", "desc": "柔和淡入淡出，稳重大方"},
+    "slide":     {"label": "滑入滑出", "icon": "⬅️", "desc": "左滑出、右滑入，无黑屏"},
+    "crossfade": {"label": "叠化溶解", "icon": "✨", "desc": "平滑交叉融合，不闪黑"},
+    "slide_up":  {"label": "上推翻页", "icon": "⬆️", "desc": "上滑出、底部推入"},
+    "wipe":      {"label": "横向擦除", "icon": "📖", "desc": "左至右平滑揭页覆盖"},
+    "none":      {"label": "直接切换", "icon": "⚡", "desc": "无过渡动画，瞬间切页"},
+}
+
+_PAIR_TRANSITIONS = ("slide", "slide_up", "crossfade", "wipe")
+
+
+def normalize_transition(val) -> str:
+    key = (str(val or "fade")).strip().lower()
+    return key if key in TRANSITION_PRESETS else "fade"
+
 TTS_STYLE_PRESETS = {
     "default":      {"label": "默认自然", "desc": "还原原声自然语调", "instruct": ""},
     "gentle":       {"label": "温和亲切", "desc": "像老师面对面耐心讲解", "instruct": "请用温和亲切、清晰自然的老师讲课语气朗读"},
@@ -288,7 +305,8 @@ REVIEW_DIR = os.path.join(BASE_DIR, 'static', 'outputs', 'review')
 
 def _save_recompose_manifest(session_id, output_video_path, slides_data,
                              dh_results, dh_pages, video_mode, pip_layout,
-                             studio_bg="tech", enable_subtitles=False, slide_pause=0.8):
+                             studio_bg="tech", enable_subtitles=False, slide_pause=0.8,
+                             transition="fade"):
     """把重合成所需的素材与元信息留档到 static/outputs/recompose/<session_id>/。"""
     sess_dir = os.path.join(RECOMPOSE_DIR, session_id)
     img_dir = os.path.join(sess_dir, 'images')
@@ -326,6 +344,7 @@ def _save_recompose_manifest(session_id, output_video_path, slides_data,
         'studio_bg': studio_bg if studio_bg in STUDIO_BG_PRESETS else 'tech',
         'enable_subtitles': bool(enable_subtitles),
         'slide_pause': round(max(0.0, min(3.0, float(slide_pause or 0.0))), 2),
+        'transition': normalize_transition(transition),
         'dh_pages': dh_pages,
         'pip_layout': pip_layout,
         'created_at': _time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -371,7 +390,7 @@ def _apply_hard_subtitles(video_path, audio_path, notes_display, work_dir, page_
 
 
 def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_bg=None,
-                          enable_subtitles=None, slide_pause=None):
+                          enable_subtitles=None, slide_pause=None, transition=None):
     """
     用留档素材重新合成成片（同步执行，不涉及任何云端调用、不产生费用）。
 
@@ -412,15 +431,18 @@ def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_
         pause_sec = float(manifest.get('slide_pause', 0.0) or 0.0)
     else:
         pause_sec = round(max(0.0, min(3.0, float(slide_pause or 0.0))), 2)
+    eff_transition = normalize_transition(transition if transition in TRANSITION_PRESETS else manifest.get('transition', 'fade'))
     c_pos = eff_layout.get('circle_position', 'bottom_right')
     seg_paths = []
 
+    valid_pages = [
+        p for p in manifest['pages']
+        if p.get('image') and p.get('audio') and os.path.isfile(p['image']) and os.path.isfile(p['audio'])
+    ]
+
     async def _render_all():
-        for p in manifest['pages']:
-            if not p.get('image') or not p.get('audio'):
-                continue
-            if not (os.path.isfile(p['image']) and os.path.isfile(p['audio'])):
-                continue
+        for i, p in enumerate(valid_pages):
+            next_img = valid_pages[i + 1]['image'] if (i + 1) < len(valid_pages) else None
             seg = os.path.join(work, f"seg_{p['page_num']}.mp4")
             if p.get('has_dh') and os.path.isfile(p.get('avatar_video') or '') \
                                and os.path.isfile(p.get('alpha_matte') or ''):
@@ -428,7 +450,8 @@ def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_
                 base_vid = os.path.join(work, f"base_{p['page_num']}.mp4")
                 await render_slide_video(p['image'], p['audio'], base_vid,
                                          video_mode=base_slide_mode, studio_bg=bg_key,
-                                         slide_pause=pause_sec)
+                                         slide_pause=pause_sec,
+                                         transition=eff_transition, next_img_path=next_img)
                 if os.path.exists(base_vid):
                     composite_pip(ppt_image=None,
                                   avatar_video=p['avatar_video'],
@@ -445,7 +468,8 @@ def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_
                 mode = base_slide_mode if video_mode == "presenter" else video_mode
                 await render_slide_video(p['image'], p['audio'], seg,
                                          video_mode=mode, studio_bg=bg_key,
-                                         slide_pause=pause_sec)
+                                         slide_pause=pause_sec,
+                                         transition=eff_transition, next_img_path=next_img)
                 sub_style = 'studio' if mode == 'studio' else 'default'
             if os.path.exists(seg):
                 if use_subtitles and p.get('notes_display'):
@@ -491,7 +515,7 @@ def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_
             f.write(f"file '{os.path.abspath(v).replace(os.sep, '/')}'\n")
     subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-f", "concat", "-safe", "0", "-i", list_path,
-                    "-c", "copy", output_path])
+                    "-c", "copy", "-movflags", "+faststart", output_path])
     cleanup_folder(work)
     print(f"[OK] 重合成完成: {output_path}")
     return os.path.basename(output_path)
@@ -1416,25 +1440,103 @@ def build_random_filter(duration):
     else: vf = f"boxblur=luma_radius=20:luma_power=1:enable='between(t,0,0.5)+between(t,{duration-0.5},{duration})',fade=t=in:st=0:d=0.5,fade=t=out:st={duration-0.5}:d=0.5"
     return vf, chosen
 
-# --- 4. 渲染单页 (支持多模式、多学科演播室背景与换页停顿) ---
+def _build_pair_transition_filter(cur_in: str, nxt_in: str, out_lbl: str,
+                                  w: int, h: int, t0: float, td: float,
+                                  transition: str) -> str:
+    """
+    构建两页之间的无缝过渡滤镜（严格限定在 w x h 区域内，无黑屏闪断）：
+    - slide:     上一页左滑出、下一页右滑入（hstack + 动态 ease-out crop）
+    - slide_up:  上一页上滑出、下一页底部推入（vstack + 动态 ease-out crop）
+    - crossfade: 叠化溶解（xfade=transition=fade）
+    - wipe:      横向擦除左→右揭页（xfade=transition=wiperight）
+    """
+    prep = (
+        f"[{cur_in}]scale={w}:{h},setsar=1,format=yuv420p[cur];"
+        f"[{nxt_in}]scale={w}:{h},setsar=1,format=yuv420p[nxt];"
+    )
+    if transition == "slide":
+        crop_x = f"if(lt(t,{t0:.3f}),0,min({w},{w}*(1-pow(1-min(1,(t-{t0:.3f})/{td:.3f}),2))))"
+        return prep + f"[cur][nxt]hstack=inputs=2,crop=w={w}:h={h}:x='{crop_x}':y=0[{out_lbl}]"
+    if transition == "slide_up":
+        crop_y = f"if(lt(t,{t0:.3f}),0,min({h},{h}*(1-pow(1-min(1,(t-{t0:.3f})/{td:.3f}),2))))"
+        return prep + f"[cur][nxt]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{crop_y}'[{out_lbl}]"
+    if transition == "crossfade":
+        return prep + f"[cur][nxt]xfade=transition=fade:duration={td:.3f}:offset={t0:.3f}[{out_lbl}]"
+    if transition == "wipe":
+        return prep + f"[cur][nxt]xfade=transition=wiperight:duration={td:.3f}:offset={t0:.3f}[{out_lbl}]"
+    return prep + f"[cur]copy[{out_lbl}]"
+
+
+# --- 4. 渲染单页 (支持多模式、多学科演播室背景、换页停顿与 6 种画面切换) ---
 async def render_slide_video(img_path, audio_path, output_video_path, video_mode="studio",
-                             effect_override=None, studio_bg="tech", slide_pause=0.0):
+                             effect_override=None, studio_bg="tech", slide_pause=0.0,
+                             transition="fade", next_img_path=None):
     if os.path.exists(output_video_path): os.remove(output_video_path)
     duration = get_audio_duration(audio_path)
     pause = max(0.0, min(3.0, float(slide_pause or 0.0)))
     total_dur = duration + pause
-    raw_effect_filter, _ = build_random_filter(total_dur)
+    trans = normalize_transition(transition)
+    use_pair = (trans in _PAIR_TRANSITIONS)
+    has_next = bool(use_pair and next_img_path and os.path.isfile(next_img_path))
+    td = min(0.45, max(0.15, total_dur * 0.25))
+    t0 = max(0.0, total_dur - td)
+
+    if trans == "none":
+        raw_effect_filter = "null"
+    elif use_pair:
+        # 无缝双页切换模式的最后一页：仅在结尾做柔和淡出，页首不做黑场淡入
+        raw_effect_filter = f"fade=t=out:st={max(0.0, total_dur - 0.45):.3f}:d=0.45" if total_dur >= 1.0 else "null"
+    else:
+        raw_effect_filter, _ = build_random_filter(total_dur)
 
     cmd = []
-    
-    # 🌟 模式一：演播室模式 (叠加学科背景)
+
+    # 🌟 模式一：演播室模式 (演播室背景固定不动，仅大屏框内 PPT 画面执行切换)
     if video_mode == "studio":
         bg_path = resolve_studio_bg_path(studio_bg)
         if not os.path.exists(bg_path): return None
         w, h = SCREEN_LAYOUT['w'], SCREEN_LAYOUT['h']
         x, y = SCREEN_LAYOUT['x'], SCREEN_LAYOUT['y']
-        
-        if pause > 0.01:
+
+        if has_next:
+            pair_vf = _build_pair_transition_filter("1:v", "2:v", "ppt", w, h, t0, td, trans)
+            if pause > 0.01:
+                filter_complex = (
+                    f"{pair_vf};"
+                    f"[0:v][ppt]overlay=x={x}:y={y}:shortest=1[outv];"
+                    f"[3:a]apad=pad_dur={pause:.3f}[outa]"
+                )
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-framerate", "24", "-loop", "1", "-i", bg_path,
+                    "-framerate", "24", "-loop", "1", "-i", img_path,
+                    "-framerate", "24", "-loop", "1", "-i", next_img_path,
+                    "-i", audio_path,
+                    "-filter_complex", filter_complex,
+                    "-map", "[outv]", "-map", "[outa]",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-t", f"{total_dur:.3f}",
+                    output_video_path
+                ]
+            else:
+                filter_complex = (
+                    f"{pair_vf};"
+                    f"[0:v][ppt]overlay=x={x}:y={y}:shortest=1[outv]"
+                )
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-framerate", "24", "-loop", "1", "-i", bg_path,
+                    "-framerate", "24", "-loop", "1", "-i", img_path,
+                    "-framerate", "24", "-loop", "1", "-i", next_img_path,
+                    "-i", audio_path,
+                    "-filter_complex", filter_complex,
+                    "-map", "[outv]", "-map", "3:a",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p",
+                    "-t", f"{total_dur:.3f}",
+                    output_video_path
+                ]
+        elif pause > 0.01:
             filter_complex = (
                 f"[1:v]scale={w}:{h},setsar=1,{raw_effect_filter}[ppt];"
                 f"[0:v][ppt]overlay=x={x}:y={y}:shortest=1[outv];"
@@ -1467,10 +1569,41 @@ async def render_slide_video(img_path, audio_path, output_video_path, video_mode
                 "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p", "-shortest",
                 output_video_path
             ]
-        
+
     # 🌟 模式二：默认模式 (全屏PPT，无背景)
     else:
-        if pause > 0.01:
+        if has_next:
+            pair_vf = _build_pair_transition_filter("0:v", "1:v", "outv", 1920, 1080, t0, td, trans)
+            if pause > 0.01:
+                filter_complex = (
+                    f"{pair_vf};"
+                    f"[2:a]apad=pad_dur={pause:.3f}[outa]"
+                )
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-framerate", "24", "-loop", "1", "-i", img_path,
+                    "-framerate", "24", "-loop", "1", "-i", next_img_path,
+                    "-i", audio_path,
+                    "-filter_complex", filter_complex,
+                    "-map", "[outv]", "-map", "[outa]",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-t", f"{total_dur:.3f}",
+                    output_video_path
+                ]
+            else:
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-framerate", "24", "-loop", "1", "-i", img_path,
+                    "-framerate", "24", "-loop", "1", "-i", next_img_path,
+                    "-i", audio_path,
+                    "-filter_complex", pair_vf,
+                    "-map", "[outv]", "-map", "2:a",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-r", "24", "-pix_fmt", "yuv420p",
+                    "-t", f"{total_dur:.3f}",
+                    output_video_path
+                ]
+        elif pause > 0.01:
             filter_complex = (
                 f"[0:v]{raw_effect_filter}[outv];"
                 f"[1:a]apad=pad_dur={pause:.3f}[outa]"
@@ -1642,7 +1775,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                               studio_bg="tech", enable_subtitles=False,
                               tts_speed=1.0, tts_style="default", tts_style_custom="",
                               slide_pause=0.8, tts_provider=None,
-                              stop_after_tts_for_review=False, review_meta=None):
+                              stop_after_tts_for_review=False, review_meta=None,
+                              transition="fade"):
     total_slides = 0
     effective_provider = (tts_provider or TTS_PROVIDER).lower()
     try:
@@ -2195,6 +2329,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
             "studio_bg": studio_bg,
             "enable_subtitles": bool(enable_subtitles),
             "slide_pause": slide_pause,
+            "transition": normalize_transition(transition),
             "tts_speed": tts_speed,
             "tts_style": tts_style,
             "tts_style_custom": tts_style_custom,
@@ -2256,6 +2391,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
             is_circle_layout = (pip_layout or {}).get("style") == "circle"
             dh_base_mode = "default" if is_circle_layout else "studio"
             sub_layout_style = "default"
+            eff_trans = normalize_transition(transition)
+            next_img = slides_data[idx + 1]['img'] if (idx + 1) < len(slides_data) else None
             if video_mode == "presenter" and idx in dh_results:
                 # 选中页面：圆形头像模式用全屏 PPT 作底图；演播室半身模式用 studio 作底图
                 sub_layout_style = "circle" if is_circle_layout else "studio"
@@ -2264,7 +2401,8 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                     base_vid = d['vid'].replace('.mp4', '_base.mp4')
                     await render_slide_video(d['img'], d['aud'], base_vid,
                                              video_mode=dh_base_mode, studio_bg=studio_bg,
-                                             slide_pause=slide_pause)
+                                             slide_pause=slide_pause,
+                                             transition=eff_trans, next_img_path=next_img)
                     if os.path.exists(base_vid):
                         composite_pip(
                             ppt_image=None,
@@ -2285,25 +2423,29 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
                     print(f"[WARN] 第{idx+1}页数字人合成失败: {e}，回退到 {dh_base_mode} 模式")
                     result = await render_slide_video(d['img'], d['aud'], d['vid'],
                                                       video_mode=dh_base_mode, studio_bg=studio_bg,
-                                                      slide_pause=slide_pause)
+                                                      slide_pause=slide_pause,
+                                                      transition=eff_trans, next_img_path=next_img)
             elif video_mode == "presenter" and dh_pages and (idx + 1) in dh_pages:
                 # 选中了数字人但生成失败的页面：保持对应底图画风（无数字人）
                 sub_layout_style = "studio" if dh_base_mode == "studio" else "default"
                 print(f"[WARN] 第{idx+1}页数字人缺失，按 {dh_base_mode} 模式渲染（无数字人）")
                 result = await render_slide_video(d['img'], d['aud'], d['vid'],
                                                   video_mode=dh_base_mode, studio_bg=studio_bg,
-                                                  slide_pause=slide_pause)
+                                                  slide_pause=slide_pause,
+                                                  transition=eff_trans, next_img_path=next_img)
             elif video_mode == "presenter":
                 # 未选中页面：全屏模式
                 sub_layout_style = "default"
                 result = await render_slide_video(d['img'], d['aud'], d['vid'],
-                                                  video_mode="default", slide_pause=slide_pause)
+                                                  video_mode="default", slide_pause=slide_pause,
+                                                  transition=eff_trans, next_img_path=next_img)
             else:
                 # 其他模式：原有逻辑
                 sub_layout_style = "studio" if video_mode == "studio" else "default"
                 result = await render_slide_video(d['img'], d['aud'], d['vid'],
                                                   video_mode=video_mode, studio_bg=studio_bg,
-                                                  slide_pause=slide_pause)
+                                                  slide_pause=slide_pause,
+                                                  transition=eff_trans, next_img_path=next_img)
 
             # 硬字幕烧录（用户勾选时，在单页成片/数字人合成后叠在最上层）
             if result and enable_subtitles and d.get('notes_display'):
@@ -2336,7 +2478,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
     with open(list_path, "w", encoding="utf-8") as f:
         for v in valid_vids: f.write(f"file '{os.path.abspath(v).replace(os.sep, '/')}'\n")
 
-    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", output_video_path])
+    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", "-movflags", "+faststart", output_video_path])
 
     # 有数字人的任务：把"事后换比例重新合成"所需的素材留一份再清理临时目录。
     # 数字人产物本身在 heygen_work/ 下不会被删，但幻灯片图和分段音频在 temp_dir
@@ -2348,7 +2490,7 @@ async def generate_video_task(ppt_path, output_video_path, temp_dir, voice_name,
         _save_recompose_manifest(session_id, output_video_path, slides_data,
                                  dh_results or {}, dh_pages, video_mode, pip_layout,
                                  studio_bg=studio_bg, enable_subtitles=enable_subtitles,
-                                 slide_pause=slide_pause)
+                                 slide_pause=slide_pause, transition=transition)
     except Exception as e:
         print(f"[WARN] 重合成素材保存失败（不影响本次成片）: {e}")
 
@@ -2640,6 +2782,7 @@ async def resume_from_review_async(session_id: str) -> bool:
     studio_bg = state.get("studio_bg", "tech")
     enable_subtitles = bool(state.get("enable_subtitles", False))
     slide_pause = float(state.get("slide_pause", 0.8) or 0.0)
+    transition = normalize_transition(state.get("transition", "fade"))
     dh_pages = state.get("dh_pages") or []
     digital_human_photo = state.get("digital_human_photo")
     pose_assignments = state.get("pose_assignments")
@@ -2698,6 +2841,7 @@ async def resume_from_review_async(session_id: str) -> bool:
             is_circle_layout = (pip_layout or {}).get("style") == "circle"
             dh_base_mode = "default" if is_circle_layout else "studio"
             sub_layout_style = "default"
+            next_img = slides_data[idx + 1]["img"] if (idx + 1) < len(slides_data) else None
             if video_mode == "presenter" and idx in dh_results:
                 sub_layout_style = "circle" if is_circle_layout else "studio"
                 try:
@@ -2705,7 +2849,8 @@ async def resume_from_review_async(session_id: str) -> bool:
                     base_vid = d["vid"].replace(".mp4", "_base.mp4")
                     await render_slide_video(d["img"], d["aud"], base_vid,
                                              video_mode=dh_base_mode, studio_bg=studio_bg,
-                                             slide_pause=slide_pause)
+                                             slide_pause=slide_pause,
+                                             transition=transition, next_img_path=next_img)
                     if os.path.exists(base_vid):
                         composite_pip(
                             ppt_image=None,
@@ -2726,21 +2871,25 @@ async def resume_from_review_async(session_id: str) -> bool:
                     print(f"[WARN] [Resume] 第{idx+1}页数字人合成失败: {e}")
                     result = await render_slide_video(d["img"], d["aud"], d["vid"],
                                                       video_mode=dh_base_mode, studio_bg=studio_bg,
-                                                      slide_pause=slide_pause)
+                                                      slide_pause=slide_pause,
+                                                      transition=transition, next_img_path=next_img)
             elif video_mode == "presenter" and dh_pages and (idx + 1) in dh_pages:
                 sub_layout_style = "studio" if dh_base_mode == "studio" else "default"
                 result = await render_slide_video(d["img"], d["aud"], d["vid"],
                                                   video_mode=dh_base_mode, studio_bg=studio_bg,
-                                                  slide_pause=slide_pause)
+                                                  slide_pause=slide_pause,
+                                                  transition=transition, next_img_path=next_img)
             elif video_mode == "presenter":
                 sub_layout_style = "default"
                 result = await render_slide_video(d["img"], d["aud"], d["vid"],
-                                                  video_mode="default", slide_pause=slide_pause)
+                                                  video_mode="default", slide_pause=slide_pause,
+                                                  transition=transition, next_img_path=next_img)
             else:
                 sub_layout_style = "studio" if video_mode == "studio" else "default"
                 result = await render_slide_video(d["img"], d["aud"], d["vid"],
                                                   video_mode=video_mode, studio_bg=studio_bg,
-                                                  slide_pause=slide_pause)
+                                                  slide_pause=slide_pause,
+                                                  transition=transition, next_img_path=next_img)
 
             if result and enable_subtitles and d.get("notes_display"):
                 await asyncio.to_thread(
@@ -2769,13 +2918,13 @@ async def resume_from_review_async(session_id: str) -> bool:
         for v in valid_vids:
             f.write(f"file '{os.path.abspath(v).replace(os.sep, '/')}'\n")
     subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", output_video_path])
+                    "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", "-movflags", "+faststart", output_video_path])
 
     try:
         _save_recompose_manifest(session_id, output_video_path, slides_data,
                                  dh_results or {}, dh_pages, video_mode, pip_layout,
                                  studio_bg=studio_bg, enable_subtitles=enable_subtitles,
-                                 slide_pause=slide_pause)
+                                 slide_pause=slide_pause, transition=transition)
     except Exception as e:
         print(f"[WARN] [Resume] 重合成素材保存失败: {e}")
 

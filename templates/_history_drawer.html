@@ -378,6 +378,17 @@
                 if (gp.slide_pause !== undefined && gp.slide_pause !== null) {
                     pills.push({ t: `⏸ ${Number(gp.slide_pause)}s`, c: 'bg-gray-50 text-gray-600 border-gray-200' });
                 }
+                const _tMap = {
+                    fade: '🌫️ 渐入渐出',
+                    slide: '⬅️ 滑入滑出',
+                    crossfade: '✨ 叠化溶解',
+                    slide_up: '⬆️ 上推翻页',
+                    wipe: '📖 横向擦除',
+                    none: '⚡ 直接切换',
+                };
+                if (gp.transition && gp.transition !== 'fade' && _tMap[gp.transition]) {
+                    pills.push({ t: _tMap[gp.transition], c: 'bg-indigo-50 text-indigo-700 border-indigo-200' });
+                }
             }
             const pillsHtml = pills.length
                 ? `<div class="mt-2 flex items-center gap-1 flex-wrap">${pills.map(p =>
@@ -396,8 +407,17 @@
                 if (gp.tts_style) voiceLines.push(`语气：${gp.tts_style}`);
                 if (gp.slide_pause !== undefined && gp.slide_pause !== null) voiceLines.push(`换页停顿：${Number(gp.slide_pause)}s`);
 
+                const _tNameMap = {
+                    fade: '渐入渐出',
+                    slide: '滑入滑出',
+                    crossfade: '叠化溶解',
+                    slide_up: '上推翻页',
+                    wipe: '横向擦除',
+                    none: '直接切换',
+                };
                 const visualLines = [`视频模式：${m.label}`];
                 if (gp.studio_bg) visualLines.push(`演播室背景：${gp.studio_bg}`);
+                visualLines.push(`画面切换：${_tNameMap[gp.transition] || '渐入渐出'}`);
                 visualLines.push(`硬字幕：${gp.enable_subtitles ? '已开启' : '未开启'}`);
 
                 const dhLines = [];
