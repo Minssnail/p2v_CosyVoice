@@ -78,9 +78,10 @@
                             <p class="text-sm text-gray-500"><span class="font-semibold text-blue-600">点击上传</span> 或拖拽文件</p>
                         </div>
                         <input id="dropzone-file" name="file" type="file" class="hidden" accept=".pptx" required />
+                        <input id="reuse-ppt-session" name="reuse_ppt_session" type="hidden" value="" />
                     </label>
                 </div>
-                <p id="file-name" class="mt-2 text-sm text-green-600 font-bold text-center h-5"></p>
+                <p id="file-name" class="mt-2 text-sm text-green-600 font-bold text-center min-h-[20px]"></p>
             </div>
 
             <!-- 2. 配音角色选择 (动态) -->
@@ -1071,6 +1072,8 @@
         fileInput.addEventListener('change', e => { if(e.target.files.length) handleFile(e.target.files[0]); });
 
         function handleFile(file) {
+            const reuseInput = document.getElementById('reuse-ppt-session');
+            if (reuseInput) reuseInput.value = '';
             fileNameDisplay.innerText = '✅ ' + file.name;
             dropzone.classList.add('border-green-400', 'bg-green-50');
             // 如果当前是 presenter 模式，自动触发 PPT 预览
@@ -1180,8 +1183,9 @@
             const pptPanel = document.getElementById('ppt-page-panel');
             if (show) {
                 dhPanel.classList.remove('hidden');
-                // 如果已上传文件，自动触发 PPT 预览
-                if (fileInput.files && fileInput.files.length > 0) {
+                // 如果已上传文件或处于「一键重做」复用原 PPT，自动触发 PPT 预览
+                const _hasReusePpt = !!(document.getElementById('reuse-ppt-session')?.value);
+                if ((fileInput.files && fileInput.files.length > 0) || _hasReusePpt) {
                     pptPanel.classList.remove('hidden');
                     triggerPPTPreview();
                 }
@@ -1831,7 +1835,15 @@
             toolbar.classList.add('hidden');
 
             const fd = new FormData();
-            fd.append('file', fileInput.files[0]);
+            const reuseSid = document.getElementById('reuse-ppt-session')?.value || '';
+            if (fileInput.files && fileInput.files.length > 0) {
+                fd.append('file', fileInput.files[0]);
+            } else if (reuseSid) {
+                fd.append('reuse_ppt_session', reuseSid);
+            } else {
+                loading.classList.add('hidden');
+                return;
+            }
 
             try {
                 const resp = await fetch('/api/ppt/preview', { method: 'POST', body: fd });
@@ -2045,6 +2057,103 @@
             m.classList.add('hidden');
             m.classList.remove('flex');
         }
+
+        // ─── 🆕 一键重做：从 /?redo=<session_id> 自动加载原 PPT 与上次全部参数 ───
+        (async function initRedoMode() {
+            const params = new URLSearchParams(window.location.search);
+            const redoSid = (params.get('redo') || '').trim();
+            if (!redoSid) return;
+            try {
+                const resp = await fetch(`/api/redo/${encodeURIComponent(redoSid)}`);
+                const d = await resp.json();
+                if (!resp.ok || d.error) {
+                    alert(d.error || '无法加载原任务参数');
+                    return;
+                }
+                const reuseInput = document.getElementById('reuse-ppt-session');
+                if (reuseInput) reuseInput.value = d.session_id;
+                if (fileInput) fileInput.removeAttribute('required');
+                if (fileNameDisplay) {
+                    fileNameDisplay.innerHTML = `✅ 已自动复用原 PPT：<b>${d.source_filename}</b> <span class="text-xs font-normal text-blue-600">（可直接改音色/语速/模式后提交，或点击上方重新上传替换）</span>`;
+                }
+                if (dropzone) dropzone.classList.add('border-green-400', 'bg-green-50');
+
+                const gp = d.gen_params || {};
+                // 1. 语音引擎
+                if (gp.tts_provider) {
+                    const pr = document.querySelector(`input[name="tts_provider"][value="${gp.tts_provider}"]`);
+                    if (pr) { pr.checked = true; pr.dispatchEvent(new Event('change')); }
+                }
+                // 2. 音色（按显示名称匹配）
+                const vName = gp.voice_name || d.voice_name || '';
+                if (vName) {
+                    document.querySelectorAll('input[name="voice"]').forEach(r => {
+                        const cardTxt = r.closest('label')?.textContent || '';
+                        if (cardTxt.includes(vName)) {
+                            r.checked = true;
+                            r.dispatchEvent(new Event('change'));
+                        }
+                    });
+                }
+                // 3. 语速
+                if (gp.tts_speed) {
+                    const spdSlider = document.getElementById('tts-speed-slider');
+                    if (spdSlider) {
+                        spdSlider.value = Number(gp.tts_speed).toFixed(2);
+                        spdSlider.dispatchEvent(new Event('input'));
+                    }
+                }
+                // 4. 语气风格（匹配预设标签，未命中则填自定义）
+                if (gp.tts_style) {
+                    let matchedStyle = false;
+                    document.querySelectorAll('input[name="tts_style"]').forEach(r => {
+                        const lbl = r.closest('label')?.querySelector('.text-xs.font-bold')?.textContent?.trim();
+                        if (lbl && lbl === gp.tts_style) {
+                            r.checked = true;
+                            r.dispatchEvent(new Event('change'));
+                            matchedStyle = true;
+                        }
+                    });
+                    if (!matchedStyle && gp.tts_style !== '默认自然') {
+                        const customIn = document.querySelector('input[name="tts_style_custom"]');
+                        if (customIn) { customIn.value = gp.tts_style; customIn.dispatchEvent(new Event('input')); }
+                    }
+                }
+                // 5. 换页停顿
+                if (gp.slide_pause !== undefined && gp.slide_pause !== null) {
+                    const pVal = String(Number(gp.slide_pause));
+                    const pr = document.querySelector(`input[name="slide_pause"][value="${pVal}"]`);
+                    if (pr) { pr.checked = true; pr.dispatchEvent(new Event('change')); }
+                }
+                // 6. 硬字幕
+                const subCb = document.querySelector('input[name="enable_subtitles"]');
+                if (subCb && gp.enable_subtitles !== undefined) subCb.checked = !!gp.enable_subtitles;
+                // 7. 画面切换
+                if (gp.transition) {
+                    const tr = document.querySelector(`input[name="transition"][value="${gp.transition}"]`);
+                    if (tr) { tr.checked = true; tr.dispatchEvent(new Event('change')); }
+                }
+                // 8. 演播室背景（按中文名称匹配）
+                if (gp.studio_bg) {
+                    document.querySelectorAll('input[name="studio_bg"]').forEach(r => {
+                        const lbl = r.closest('label')?.querySelector('.text-xs.font-bold')?.textContent?.trim();
+                        if (lbl && lbl === gp.studio_bg) {
+                            r.checked = true;
+                            r.dispatchEvent(new Event('change'));
+                        }
+                    });
+                }
+                // 9. 视频模式（放在最后触发，自动联动数字人面板与 PPT 预览）
+                const vm = gp.video_mode || d.video_mode || 'studio';
+                const vmRadio = document.querySelector(`input[name="video_mode"][value="${vm}"]`);
+                if (vmRadio) {
+                    vmRadio.checked = true;
+                    vmRadio.dispatchEvent(new Event('change'));
+                }
+            } catch (e) {
+                console.warn('[Redo] 加载原任务失败:', e);
+            }
+        })();
     </script>
 
     {% include '_history_drawer.html' %}

@@ -390,7 +390,8 @@ def _apply_hard_subtitles(video_path, audio_path, notes_display, work_dir, page_
 
 
 def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_bg=None,
-                          enable_subtitles=None, slide_pause=None, transition=None):
+                          enable_subtitles=None, slide_pause=None, transition=None,
+                          video_mode_override=None):
     """
     用留档素材重新合成成片（同步执行，不涉及任何云端调用、不产生费用）。
 
@@ -420,6 +421,8 @@ def recompose_with_layout(session_id, pip_layout=None, output_path=None, studio_
 
     video_mode = manifest.get('video_mode', 'presenter')
     has_any_dh = any(bool(p.get('has_dh')) for p in manifest.get('pages', []))
+    if not has_any_dh and video_mode_override in ('studio', 'default'):
+        video_mode = video_mode_override
     eff_layout = pip_layout if pip_layout is not None else (manifest.get('pip_layout') or {})
     is_circle = has_any_dh and eff_layout.get('style') == 'circle'
     base_slide_mode = "default" if is_circle else ("studio" if has_any_dh else video_mode)

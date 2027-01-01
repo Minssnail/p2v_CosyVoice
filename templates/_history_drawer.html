@@ -334,9 +334,22 @@
                    </button>`
                 : '';
 
+            const reviewBtnHtml = item.has_review && item.review_url
+                ? `<a href="${_escHtml(item.review_url)}" title="回到语音审听工作台修改单页/单段配音后重新出片"
+                      class="px-2 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-medium text-emerald-700 transition-colors whitespace-nowrap shrink-0">
+                       🎧 改配音
+                   </a>`
+                : '';
+            const redoBtnHtml = item.has_source_ppt && item.redo_url
+                ? `<a href="${_escHtml(item.redo_url)}" title="免重新上传原 PPT，带入上次参数回到首页换音色/重做"
+                      class="px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[11px] font-medium text-indigo-700 transition-colors whitespace-nowrap shrink-0">
+                       ↻ 重做
+                   </a>`
+                : '';
+
             if (item.status === 'completed' && item.file_exists) {
                 actionsHtml = `
-                    <div class="flex items-center gap-1.5 mt-2 flex-nowrap">
+                    <div class="flex items-center gap-1.5 mt-2 flex-wrap">
                         <button type="button" onclick="playHistoryVideo(${idx})"
                                 class="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0">
                             ▶ 播放
@@ -349,14 +362,16 @@
                            class="px-1.5 py-1 rounded-lg text-xs text-gray-400 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0">
                             详情 ↗
                         </a>
+                        ${reviewBtnHtml}
+                        ${redoBtnHtml}
                         ${detailBtnHtml}
                     </div>`;
             } else if (item.status === 'processing') {
                 actionsHtml = `<div class="flex items-center justify-between gap-2 mt-2"><span class="text-[11px] text-gray-400">后台正在渲染，完成后自动可播放与下载</span>${detailBtnHtml}</div>`;
             } else if (item.status === 'failed') {
-                actionsHtml = `<div class="mt-1.5 text-[11px] text-red-500 truncate" title="${_escHtml(item.error_msg)}">${_escHtml(item.error_msg || '生成异常')}</div>`;
+                actionsHtml = `<div class="mt-1.5 flex items-center justify-between gap-2"><span class="text-[11px] text-red-500 truncate" title="${_escHtml(item.error_msg)}">${_escHtml(item.error_msg || '生成异常')}</span>${redoBtnHtml}</div>`;
             } else {
-                actionsHtml = `<div class="flex items-center justify-between gap-2 mt-2"><span class="text-[11px] text-amber-600">本地视频文件不存在</span>${detailBtnHtml}</div>`;
+                actionsHtml = `<div class="flex items-center justify-between gap-2 mt-2"><span class="text-[11px] text-amber-600">本地视频文件不存在</span>${redoBtnHtml}${detailBtnHtml}</div>`;
             }
 
             // 紧凑摘要胶囊（仅展示核心差异标签）

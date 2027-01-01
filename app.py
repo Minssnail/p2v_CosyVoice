@@ -578,20 +578,26 @@ if DIGITAL_HUMAN_ENABLED:
     @app.route('/api/ppt/preview', methods=['POST'])
     @login_required
     def ppt_preview():
-        """PPT 预览：上传 PPTX，导出缩略图 + 提取备注"""
-        if 'file' not in request.files:
-            return jsonify({"error": "未上传文件"}), 400
-        file = request.files['file']
-        if file.filename == '' or not file.filename.lower().endswith('.pptx'):
-            return jsonify({"error": "请上传 .pptx 文件"}), 400
-
+        """PPT 预览：上传 PPTX 或复用历史 PPT，导出缩略图 + 提取备注"""
+        file = request.files.get('file')
+        reuse_sid = (request.form.get('reuse_ppt_session') or '').strip()
         preview_session_id = str(uuid.uuid4())[:8]
         temp_dir = os.path.join(UPLOAD_FOLDER, f"temp_{preview_session_id}")
         os.makedirs(temp_dir, exist_ok=True)
 
-        # 保存上传的 PPTX
-        pptx_path = os.path.join(temp_dir, file.filename)
-        file.save(pptx_path)
+        if file and file.filename and file.filename.lower().endswith('.pptx'):
+            pptx_path = os.path.join(temp_dir, file.filename)
+            file.save(pptx_path)
+        elif reuse_sid:
+            asset = db.get_video_asset_by_session(reuse_sid, user_id=session['user_id'])
+            root_sid = (asset.get('parent_session_id') or asset.get('session_id')) if asset else reuse_sid
+            src_ppt = (_find_uploaded_ppt(root_sid) or _find_uploaded_ppt(reuse_sid)) if asset else None
+            if not src_ppt:
+                return jsonify({"error": "原 PPT 文件已不存在，请重新上传"}), 404
+            pptx_path = os.path.join(temp_dir, os.path.basename(src_ppt))
+            shutil.copy2(src_ppt, pptx_path)
+        else:
+            return jsonify({"error": "请上传 .pptx 文件"}), 400
 
         # 导出缩略图（480x270）
         try:
@@ -851,19 +857,53 @@ if DIGITAL_HUMAN_ENABLED:
 
 # ─── 主页面 ───
 
+def _find_uploaded_ppt(session_id: str) -> str | None:
+    """在 static/uploads 中查找指定 session_id 留存的原 PPT 文件。"""
+    if not session_id:
+        return None
+    prefix = f"{session_id}_"
+    try:
+        for fn in os.listdir(UPLOAD_FOLDER):
+            if fn.startswith(prefix) and fn.lower().endswith(('.pptx', '.ppt')):
+                full = os.path.join(UPLOAD_FOLDER, fn)
+                if os.path.isfile(full):
+                    return full
+    except OSError:
+        pass
+    return None
+
+
 @app.route('/', methods=['GET', 'POST'])
 @login_required
 def index():
     if request.method == 'POST':
-        if 'file' not in request.files: return jsonify({"error": "未上传文件"}), 400
-        file = request.files['file']
-        if file.filename == '': return jsonify({"error": "文件名为空"}), 400
+        file = request.files.get('file')
+        reuse_sid = (request.form.get('reuse_ppt_session') or '').strip()
+        orig_filename = ''
+        src_reuse_path = None
 
-        if file:
+        if file and file.filename:
+            orig_filename = file.filename
+        elif reuse_sid:
+            user_id_chk = session['user_id']
+            asset = db.get_video_asset_by_session(reuse_sid, user_id=user_id_chk)
+            root_sid = (asset.get('parent_session_id') or asset.get('session_id')) if asset else reuse_sid
+            if asset:
+                src_reuse_path = _find_uploaded_ppt(root_sid) or _find_uploaded_ppt(reuse_sid)
+            if not src_reuse_path:
+                return jsonify({"error": "原 PPT 文件已不存在，请重新上传"}), 404
+            orig_filename = (asset.get('source_filename') if asset else '') or os.path.basename(src_reuse_path).split('_', 1)[-1]
+        else:
+            return jsonify({"error": "未上传文件"}), 400
+
+        if orig_filename:
             session_id = str(uuid.uuid4())[:8]
-            safe_filename = f"{session_id}_{file.filename}"
+            safe_filename = f"{session_id}_{orig_filename}"
             upload_path = os.path.join(UPLOAD_FOLDER, safe_filename)
-            file.save(upload_path)
+            if src_reuse_path:
+                shutil.copy2(src_reuse_path, upload_path)
+            else:
+                file.save(upload_path)
 
             # PPT 包结构预检：坏包文件会让 PowerPoint COM 打开失败或 0 页导出，
             # 故障表现隐蔽（服务端日志静默），这里提前拦截并给出可操作提示
@@ -1167,8 +1207,8 @@ def index():
                 db.create_video_asset(
                     user_id=user_id,
                     session_id=session_id,
-                    title=clean_ppt_title(file.filename),
-                    source_filename=file.filename,
+                    title=clean_ppt_title(orig_filename),
+                    source_filename=orig_filename,
                     output_filename=output_video_name,
                     video_mode=video_mode,
                     voice_name=voice_label,
@@ -1194,7 +1234,7 @@ def index():
                                          transition=transition,
                                          tts_provider=req_tts_provider,
                                          stop_after_tts_for_review=review_audio_first,
-                                         review_meta={'user_id': user_id, 'title': clean_ppt_title(file.filename), 'slide_count': slide_count},
+                                         review_meta={'user_id': user_id, 'title': clean_ppt_title(orig_filename), 'slide_count': slide_count},
                                          **dh_extra_kwargs)
                 _tasks[session_id]["success"] = success
                 if review_audio_first:
@@ -1307,19 +1347,63 @@ def api_list_videos():
         page_size = 12
 
     data = db.get_user_videos(user_id, keyword=keyword, mode=mode, page=page, page_size=page_size)
-    data["items"] = [format_video_asset_for_api(it, OUTPUT_FOLDER) for it in data["items"]]
+    from ppt2video_engine import REVIEW_DIR
+    enriched = []
+    for it in data["items"]:
+        fmt = format_video_asset_for_api(it, OUTPUT_FOLDER)
+        root_sid = it.get("parent_session_id") or it.get("session_id") or ""
+        rev_state = os.path.join(REVIEW_DIR, root_sid, "review_state.json") if root_sid else ""
+        has_rev = bool(rev_state and os.path.isfile(rev_state))
+        has_ppt = bool(_find_uploaded_ppt(root_sid) or _find_uploaded_ppt(it.get("session_id") or ""))
+        fmt["has_review"] = has_rev
+        fmt["review_url"] = f"/review/{root_sid}" if has_rev else ""
+        fmt["has_source_ppt"] = has_ppt
+        fmt["redo_url"] = f"/?redo={root_sid}" if has_ppt else ""
+        enriched.append(fmt)
+    data["items"] = enriched
     data["digital_human_enabled"] = DIGITAL_HUMAN_ENABLED
     return jsonify(data)
+
+
+@app.route('/api/redo/<session_id>', methods=['GET'])
+@login_required
+def api_redo_info(session_id):
+    """获取某历史任务的原 PPT 与生成参数，供首页「一键重做」自动回填。"""
+    user_id = session['user_id']
+    asset = db.get_video_asset_by_session(session_id, user_id=user_id)
+    if not asset:
+        return jsonify({'error': '未找到该视频记录'}), 404
+    root_sid = asset.get('parent_session_id') or asset.get('session_id') or session_id
+    ppt_path = _find_uploaded_ppt(root_sid) or _find_uploaded_ppt(session_id)
+    if not ppt_path:
+        return jsonify({'error': '该任务的原始 PPT 文件已不存在，请重新上传'}), 404
+    gp = {}
+    if asset.get('gen_params'):
+        try:
+            gp = json.loads(asset['gen_params']) if isinstance(asset['gen_params'], str) else dict(asset['gen_params'])
+        except Exception:
+            gp = {}
+    src_name = asset.get('source_filename') or os.path.basename(ppt_path).split('_', 1)[-1]
+    return jsonify({
+        'session_id': root_sid,
+        'title': asset.get('title') or '',
+        'source_filename': src_name,
+        'video_mode': asset.get('video_mode') or gp.get('video_mode') or 'studio',
+        'voice_name': asset.get('voice_name') or gp.get('voice_name') or '',
+        'gen_params': gp,
+    })
 
 
 @app.route('/preview/<filename>')
 @login_required
 def preview(filename):
     from ppt2video_engine import STUDIO_BG_PRESETS, TRANSITION_PRESETS
+    hide_cost_copy = (not DIGITAL_HUMAN_ENABLED) and (TTS_PROVIDER == 'cosyvoice')
     return render_template('preview.html', filename=filename,
                            studio_bg_presets=STUDIO_BG_PRESETS,
                            transition_presets=TRANSITION_PRESETS,
-                           digital_human_enabled=DIGITAL_HUMAN_ENABLED)
+                           digital_human_enabled=DIGITAL_HUMAN_ENABLED,
+                           hide_cost_copy=hide_cost_copy)
 
 @app.route('/download/<filename>')
 @login_required
@@ -1547,17 +1631,27 @@ def api_recompose():
 
     studio_bg = None
     layout = None
+    target_video_mode = None
     if layout_style == 'general':
+        vm_in = (request.form.get('video_mode') or '').strip().lower()
+        if vm_in in ('studio', 'default'):
+            target_video_mode = vm_in
         bg_in = (request.form.get('studio_bg') or '').strip()
         if bg_in in STUDIO_BG_PRESETS:
             studio_bg = bg_in
         parts = []
-        if studio_bg:
+        if target_video_mode == 'studio':
+            parts.append('演播室')
+            if studio_bg:
+                parts.append(STUDIO_BG_PRESETS[studio_bg]['label'])
+        elif target_video_mode == 'default':
+            parts.append('全屏')
+        elif studio_bg:
             parts.append(STUDIO_BG_PRESETS[studio_bg]['label'])
         if slide_pause is not None:
             parts.append(f"停顿{slide_pause:g}s")
         title_suffix = "·".join(parts) if parts else "重合成"
-        log_desc = f"style=general, studio_bg={studio_bg}, pause={slide_pause}"
+        log_desc = f"style=general, mode={target_video_mode}, studio_bg={studio_bg}, pause={slide_pause}"
     elif layout_style == 'circle':
         c_pos = (request.form.get('circle_position') or 'bottom_right').strip()
         if c_pos not in CIRCLE_POSITIONS:
@@ -1612,7 +1706,8 @@ def api_recompose():
         out_name = recompose_with_layout(session_id, layout, studio_bg=studio_bg,
                                          enable_subtitles=enable_subtitles,
                                          slide_pause=slide_pause,
-                                         transition=transition)
+                                         transition=transition,
+                                         video_mode_override=target_video_mode)
     except FileNotFoundError as e:
         return jsonify({'error': str(e), 'code': 'assets_unavailable'}), 404
     except Exception as e:
@@ -1624,20 +1719,24 @@ def api_recompose():
         user_id = session['user_id']
         orig = db.get_video_asset_by_session(session_id, user_id=user_id)
         base_title = (orig.get('title') if orig else session_id)
-        orig_mode = (orig.get('video_mode') if orig else ('presenter' if layout_style != 'general' else 'default'))
+        orig_mode = target_video_mode or (orig.get('video_mode') if orig else ('presenter' if layout_style != 'general' else 'default'))
         recomp_params = {}
         if orig and orig.get('gen_params'):
             try:
                 recomp_params = json.loads(orig['gen_params']) if isinstance(orig['gen_params'], str) else dict(orig['gen_params'])
             except Exception:
                 recomp_params = {}
+        if target_video_mode:
+            recomp_params['video_mode'] = target_video_mode
+            if target_video_mode == 'default':
+                recomp_params.pop('studio_bg', None)
         if slide_pause is not None:
             recomp_params['slide_pause'] = slide_pause
         if transition is not None:
             recomp_params['transition'] = transition
         if enable_subtitles is not None:
             recomp_params['enable_subtitles'] = bool(enable_subtitles)
-        if studio_bg:
+        if studio_bg and target_video_mode != 'default':
             recomp_params['studio_bg'] = STUDIO_BG_PRESETS[studio_bg]['label']
         if layout_style == 'circle':
             recomp_params['dh_layout_style'] = 'circle'
@@ -1685,10 +1784,18 @@ def api_recompose():
 @login_required
 def api_recompose_available(session_id):
     """查询某任务是否还留有可重合成的素材（供前端决定是否显示调整面板）。"""
-    from ppt2video_engine import RECOMPOSE_DIR
+    from ppt2video_engine import RECOMPOSE_DIR, REVIEW_DIR
     mf = os.path.join(RECOMPOSE_DIR, session_id, 'manifest.json')
+    has_rev = os.path.isfile(os.path.join(REVIEW_DIR, session_id, 'review_state.json'))
+    has_ppt = bool(_find_uploaded_ppt(session_id))
     if not os.path.isfile(mf):
-        return jsonify({'available': False})
+        return jsonify({
+            'available': False,
+            'has_review': has_rev,
+            'review_url': f'/review/{session_id}' if has_rev else '',
+            'has_source_ppt': has_ppt,
+            'redo_url': f'/?redo={session_id}' if has_ppt else '',
+        })
     try:
         with open(mf, encoding='utf-8') as f:
             m = json.load(f)
@@ -1710,6 +1817,10 @@ def api_recompose_available(session_id):
             'current_circle_position': pl.get('circle_position', 'bottom_right'),
             'current_circle_bg': pl.get('circle_bg', 'soft_blue'),
             'current_circle_ratio': pl.get('circle_ratio', 0.24),
+            'has_review': has_rev,
+            'review_url': f'/review/{session_id}' if has_rev else '',
+            'has_source_ppt': has_ppt,
+            'redo_url': f'/?redo={session_id}' if has_ppt else '',
         })
     except Exception:
         return jsonify({'available': False})

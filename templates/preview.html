@@ -29,37 +29,63 @@
                 您的浏览器不支持视频标签。
             </video>
         </div>
-        <div id="video-vpn-tip" class="hidden mb-5 px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
-            ⚠️ 当前网络（如校外 WebVPN）暂不支持在线流式预览，视频已生成成功，请直接点击右下角 <b>「下载视频」</b> 至本地播放。
+        <div id="video-vpn-tip" class="hidden mb-4 px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+            ⚠️ 当前网络（如校外 WebVPN）暂不支持在线流式预览，视频已生成成功，请直接点击下方 <b>「下载视频」</b> 至本地播放。
+        </div>
+
+        <div class="flex flex-wrap justify-end gap-3 mb-6">
+            <a id="preview-review-link" href="#" class="hidden px-4 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg hover:bg-emerald-100 text-sm font-semibold transition">🎧 回到审听改配音</a>
+            <a id="preview-redo-link" href="#" class="hidden px-4 py-2.5 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 text-sm font-semibold transition">↻ 换音色/重做</a>
+            <a href="/" class="px-5 py-2.5 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 text-sm font-semibold transition">再做一个</a>
+            <a id="download-link" href="{{ url_for('download', filename=filename) }}" class="px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 shadow-md flex items-center text-sm font-semibold transition">
+                <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
+                下载视频
+            </a>
         </div>
 
         <!-- 🆕 零费用重合成面板（所有留有素材的任务均支持调整换页停顿、硬字幕、演播室背景与数字人版式） -->
         <div id="recompose-panel" class="hidden mb-6 p-5 rounded-xl bg-gray-50 border border-gray-200">
             <div class="flex items-start justify-between mb-3">
                 <div>
-                    <h2 id="recomp-panel-title" class="font-semibold text-gray-800">调整视频外观、换页停顿与字幕（零费用重合成）</h2>
+                    <h2 id="recomp-panel-title" class="font-semibold text-gray-800">{% if hide_cost_copy %}画面参数微调{% else %}画面参数微调（零费用重合成）{% endif %}</h2>
                     <p class="text-xs text-gray-500 mt-1">
+                        {% if hide_cost_copy %}
+                        复用已生成的语音重新合成，无需重新配音；结果保存为新文件，原视频保留。
+                        {% else %}
                         复用已生成的语音与数字人重新合成，<b>不重新调用云端、不产生费用</b>；结果保存为新文件，原视频保留。
+                        {% endif %}
                     </p>
                 </div>
             </div>
 
-            <!-- 通用参数：换页停顿 + 硬字幕开关（全模式可用） -->
+            <!-- 通用参数：换页停顿 + 画面切换（默认折叠） + 硬字幕开关（全模式可用） -->
             <div class="space-y-3 mb-4">
-                <div>
-                    <div class="text-xs font-semibold text-gray-600 mb-1.5">换页停顿时长</div>
-                    <div class="grid grid-cols-5 gap-2">
+                <details class="rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">⏸ 换页停顿时长</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="rc-pause-summary" class="text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">0.8s 从容</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                        </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-5 gap-2">
                         <button type="button" data-pause="0"   class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">0s 无停顿</button>
                         <button type="button" data-pause="0.5" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">0.5s 轻快</button>
                         <button type="button" data-pause="0.8" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">0.8s 从容</button>
                         <button type="button" data-pause="1.2" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">1.2s 舒缓</button>
                         <button type="button" data-pause="1.8" class="rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">1.8s 留白</button>
                     </div>
-                </div>
+                </details>
 
-                <div>
-                    <div class="text-xs font-semibold text-gray-600 mb-1.5">画面切换方式</div>
-                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                <details class="rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">🎞️ 画面切换方式</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="rc-trans-summary" class="text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">🌫️ 渐入渐出</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                        </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-2 sm:grid-cols-3 gap-2">
                         {% if transition_presets %}
                         {% for tkey, tinfo in transition_presets.items() %}
                         <button type="button" data-trans="{{ tkey }}"
@@ -72,26 +98,39 @@
                         <button type="button" data-trans="slide" class="rc-trans-btn px-3 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300">⬅️ 滑入滑出</button>
                         {% endif %}
                     </div>
-                </div>
+                </details>
 
                 <div id="recomp-sub-wrap" class="hidden">
                     <label class="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white cursor-pointer hover:border-blue-300 transition">
                         <div class="flex items-center gap-2">
                             <span class="text-sm">📝</span>
                             <span class="text-xs font-semibold text-gray-700">自动配硬字幕</span>
-                            <span class="text-[11px] text-gray-400">（按原讲稿烧录底部中文字幕，零费用）</span>
+                            <span class="text-[11px] text-gray-400">{% if hide_cost_copy %}（按原讲稿烧录底部中文字幕）{% else %}（按原讲稿烧录底部中文字幕，零费用）{% endif %}</span>
                         </div>
                         <input type="checkbox" id="recomp-enable-subtitles" class="w-4 h-4 accent-blue-600 rounded cursor-pointer">
                     </label>
                 </div>
             </div>
 
-            <!-- 非数字人任务（演播室 / 标准全屏）专属区域 -->
+            <!-- 非数字人任务（演播室 / 标准全屏）专属区域：支持演播室 ↔ 标准全屏零费用互切 -->
             <div id="recomp-general-box" class="hidden space-y-3 mb-4">
+                <div>
+                    <div class="text-xs font-semibold text-gray-600 mb-1.5">{% if hide_cost_copy %}视频模式{% else %}视频模式（零费用互切）{% endif %}</div>
+                    <div class="grid grid-cols-2 gap-2">
+                        <button type="button" data-vmode="studio" class="rc-vmode-btn px-3 py-2 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700 transition">🖥️ 演播室模式</button>
+                        <button type="button" data-vmode="default" class="rc-vmode-btn px-3 py-2 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300 transition">⛶ 标准全屏</button>
+                    </div>
+                </div>
                 {% if studio_bg_presets %}
-                <div id="recomp-general-bg-wrap" class="hidden">
-                    <div class="text-xs font-semibold text-gray-600 mb-1.5">演播室背景风格</div>
-                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <details id="recomp-general-bg-wrap" class="hidden rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">🎨 演播室背景风格</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span class="rc-sbg-summary text-[11px] font-medium text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">科技前沿</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                        </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-2 sm:grid-cols-4 gap-2">
                         {% for bg_key, bg_info in studio_bg_presets.items() %}
                         <button type="button" data-sbg="{{ bg_key }}"
                                 class="rc-sbg-btn p-1.5 rounded-xl border-2 {% if bg_key == 'tech' %}border-blue-500 bg-blue-50{% else %}border-gray-200 bg-white hover:border-blue-300{% endif %} transition flex flex-col items-center">
@@ -101,11 +140,11 @@
                         </button>
                         {% endfor %}
                     </div>
-                </div>
+                </details>
                 {% endif %}
                 <button type="button" id="recomp-general-submit"
                         class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition shadow-sm">
-                    ✨ 按以上参数零费用重合成
+                    {% if hide_cost_copy %}✨ 按以上参数重新合成{% else %}✨ 按以上参数零费用重合成{% endif %}
                 </button>
             </div>
 
@@ -124,9 +163,15 @@
             <!-- 演播室半身模式：学科背景 + 3 档高度比例 + 一键重合成 -->
             <div id="recomp-studio-box" class="hidden space-y-3 mb-4">
                 {% if studio_bg_presets %}
-                <div>
-                    <div class="text-xs font-semibold text-gray-600 mb-1.5">演播室背景风格</div>
-                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <details class="rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">🎨 演播室背景风格</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span class="rc-sbg-summary text-[11px] font-medium text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">科技前沿</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                        </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-2 sm:grid-cols-4 gap-2">
                         {% for bg_key, bg_info in studio_bg_presets.items() %}
                         <button type="button" data-sbg="{{ bg_key }}"
                                 class="rc-sbg-btn p-1.5 rounded-xl border-2 {% if bg_key == 'tech' %}border-blue-500 bg-blue-50{% else %}border-gray-200 bg-white hover:border-blue-300{% endif %} transition flex flex-col items-center">
@@ -136,11 +181,17 @@
                         </button>
                         {% endfor %}
                     </div>
-                </div>
+                </details>
                 {% endif %}
-                <div>
-                    <div class="text-xs font-semibold text-gray-600 mb-1.5">数字人高度占画面比例</div>
-                    <div class="grid grid-cols-3 gap-2.5">
+                <details class="rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">📏 数字人高度占画面比例</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="rc-ratio-summary" class="text-[11px] font-medium text-cyan-700 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded-full">2/3 三分之二</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                        </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-3 gap-2.5">
                         <button type="button" data-ratio="0.6667"
                                 class="ratio-btn px-3 py-2.5 rounded-xl border-2 border-blue-500 bg-blue-50 transition text-center">
                             <div class="text-base font-bold text-blue-700">2/3</div>
@@ -157,59 +208,67 @@
                             <div class="text-xs text-gray-500">三分之一</div>
                         </button>
                     </div>
-                </div>
+                </details>
                 <button type="button" id="recomp-studio-submit"
                         class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition shadow-sm">
-                    🖥️ 按以上参数零费用重合成（演播室半身模式）
+                    ✨ 按以上参数零费用重合成
                 </button>
             </div>
 
-            <!-- 圆形头像模式：四角位置 + 大小 + 圆内底色 + 一键重合成 -->
+            <!-- 圆形头像模式：四角位置 + 大小 + 圆内底色（均默认折叠）+ 一键重合成 -->
             <div id="recomp-circle-box" class="hidden space-y-3 mb-4">
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                        <div class="text-xs font-semibold text-gray-600 mb-1.5">头像位置</div>
-                        <div class="grid grid-cols-4 gap-1.5">
-                            <button type="button" data-pos="bottom_right" class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">右下角</button>
-                            <button type="button" data-pos="bottom_left"  class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">左下角</button>
-                            <button type="button" data-pos="top_right"    class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">右上角</button>
-                            <button type="button" data-pos="top_left"     class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">左上角</button>
+                <details class="rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">📍 头像位置</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="rc-pos-summary" class="text-[11px] font-medium text-cyan-700 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded-full">右下角</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
                         </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-4 gap-1.5">
+                        <button type="button" data-pos="bottom_right" class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">右下角</button>
+                        <button type="button" data-pos="bottom_left"  class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">左下角</button>
+                        <button type="button" data-pos="top_right"    class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">右上角</button>
+                        <button type="button" data-pos="top_left"     class="rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">左上角</button>
                     </div>
-                    <div>
-                        <div class="text-xs font-semibold text-gray-600 mb-1.5">圆圈大小</div>
-                        <div class="grid grid-cols-3 gap-1.5">
-                            <button type="button" data-cratio="0.28" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">大</button>
-                            <button type="button" data-cratio="0.24" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">中（推荐）</button>
-                            <button type="button" data-cratio="0.20" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">小</button>
+                </details>
+                <details class="rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">⭕ 圆圈大小</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="rc-size-summary" class="text-[11px] font-medium text-cyan-700 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded-full">中（推荐）</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
                         </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-3 gap-1.5">
+                        <button type="button" data-cratio="0.28" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">大</button>
+                        <button type="button" data-cratio="0.24" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700">中（推荐）</button>
+                        <button type="button" data-cratio="0.20" class="rc-size-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700">小</button>
                     </div>
-                </div>
-                <div>
-                    <div class="text-xs font-semibold text-gray-600 mb-1.5">圆内底色</div>
-                    <div class="grid grid-cols-5 gap-2">
+                </details>
+                <details class="rounded-xl bg-white border border-gray-200 group">
+                    <summary class="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer select-none list-none hover:bg-gray-50 rounded-xl transition">
+                        <span class="text-xs font-semibold text-gray-700">🎨 圆内底色</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span id="rc-cbg-summary" class="text-[11px] font-medium text-cyan-700 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded-full">淡灰蓝</span>
+                            <svg class="w-4 h-4 text-gray-400 transition-transform duration-200 group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                        </div>
+                    </summary>
+                    <div class="px-3.5 pb-3 pt-2 border-t border-gray-100 grid grid-cols-5 gap-2">
                         <button type="button" data-cbg="soft_blue"  class="rc-bg-btn p-2 rounded-lg border-2 border-blue-500 bg-blue-50 flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#DCE6F2"></span><span class="text-[11px] font-medium text-gray-700">淡灰蓝</span></button>
                         <button type="button" data-cbg="warm_ivory" class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#EFE7D8"></span><span class="text-[11px] font-medium text-gray-700">暖米白</span></button>
                         <button type="button" data-cbg="pure_white" class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#F8FAFC"></span><span class="text-[11px] font-medium text-gray-700">纯净白</span></button>
                         <button type="button" data-cbg="deep_navy"  class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#1E3250"></span><span class="text-[11px] font-medium text-gray-700">深藏青</span></button>
                         <button type="button" data-cbg="tech_cyan"  class="rc-bg-btn p-2 rounded-lg border-2 border-gray-200 bg-white flex flex-col items-center gap-1"><span class="w-4 h-4 rounded-full border border-gray-300" style="background:#163848"></span><span class="text-[11px] font-medium text-gray-700">科技青</span></button>
                     </div>
-                </div>
+                </details>
                 <button type="button" id="recomp-circle-submit"
                         class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition shadow-sm">
-                    ⭕ 按以上参数零费用重合成（圆形头像模式）
+                    ✨ 按以上参数零费用重合成
                 </button>
             </div>
 
             <div id="recompose-status" class="text-sm text-gray-600 min-h-[20px]"></div>
-        </div>
-
-        <div class="flex justify-end gap-4">
-            <a href="/" class="px-6 py-2.5 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 transition">再做一个</a>
-            <a id="download-link" href="{{ url_for('download', filename=filename) }}" class="px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 shadow-md flex items-center transition">
-                <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
-                下载视频
-            </a>
         </div>
     </div>
 
@@ -217,6 +276,7 @@
         // 文件名形如 <session_id>_<原名>.mp4 或 <session>_r50_output.mp4，
         // 取第一段下划线前的部分作为 session_id
         const FILENAME = {{ filename | tojson }};
+        const HIDE_COST_COPY = {{ (hide_cost_copy | default(false)) | tojson }};
         const SESSION_ID = FILENAME.split('_')[0];
 
         const panel     = document.getElementById('recompose-panel');
@@ -257,9 +317,33 @@
         }
 
         function _syncGroup(selector, dataKey, val, activeCls, idleCls) {
+            let activeText = '';
             document.querySelectorAll(selector).forEach(b => {
-                b.className = (b.dataset[dataKey] === String(val)) ? activeCls : idleCls;
+                const match = (b.dataset[dataKey] === String(val));
+                b.className = match ? activeCls : idleCls;
+                if (match && !activeText) activeText = b.textContent.trim();
             });
+            if (dataKey === 'pause' && activeText) {
+                const el = document.getElementById('rc-pause-summary');
+                if (el) el.textContent = activeText;
+            } else if (dataKey === 'trans' && activeText) {
+                const el = document.getElementById('rc-trans-summary');
+                if (el) el.textContent = activeText;
+            } else if (dataKey === 'sbg' && activeText) {
+                document.querySelectorAll('.rc-sbg-summary').forEach(el => { el.textContent = activeText; });
+            } else if (dataKey === 'ratio' && activeText) {
+                const el = document.getElementById('rc-ratio-summary');
+                if (el) el.textContent = activeText.replace(/\s+/g, ' ');
+            } else if (dataKey === 'pos' && activeText) {
+                const el = document.getElementById('rc-pos-summary');
+                if (el) el.textContent = activeText;
+            } else if (dataKey === 'cratio' && activeText) {
+                const el = document.getElementById('rc-size-summary');
+                if (el) el.textContent = activeText;
+            } else if (dataKey === 'cbg' && activeText) {
+                const el = document.getElementById('rc-cbg-summary');
+                if (el) el.textContent = activeText;
+            }
         }
 
         const POS_ACTIVE  = 'rc-pos-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
@@ -274,9 +358,19 @@
         const RAT_IDLE    = 'ratio-btn px-3 py-2.5 rounded-xl border-2 border-gray-200 bg-white hover:border-blue-400 text-gray-700 transition text-center';
         const PAUSE_ACTIVE = 'rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
         const PAUSE_IDLE   = 'rc-pause-btn px-2 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300';
-        const TRANS_ACTIVE = 'rc-trans-btn px-3 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700';
-        const TRANS_IDLE   = 'rc-trans-btn px-3 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300';
+        const TRANS_ACTIVE = 'rc-trans-btn px-2.5 py-1.5 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700 transition';
+        const TRANS_IDLE   = 'rc-trans-btn px-2.5 py-1.5 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300 transition';
+        const VMODE_ACTIVE = 'rc-vmode-btn px-3 py-2 rounded-lg border-2 border-blue-500 bg-blue-50 text-xs font-semibold text-blue-700 transition';
+        const VMODE_IDLE   = 'rc-vmode-btn px-3 py-2 rounded-lg border-2 border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:border-blue-300 transition';
         _rcState.transition = 'fade';
+
+        function _setGeneralVmode(vm) {
+            _rcState.videoMode = vm === 'studio' ? 'studio' : 'default';
+            _syncGroup('.rc-vmode-btn', 'vmode', _rcState.videoMode, VMODE_ACTIVE, VMODE_IDLE);
+            if (generalBgWrap) generalBgWrap.classList.toggle('hidden', _rcState.videoMode !== 'studio');
+        }
+        document.querySelectorAll('.rc-vmode-btn').forEach(b =>
+            b.addEventListener('click', () => _setGeneralVmode(b.dataset.vmode)));
 
         document.querySelectorAll('.rc-pause-btn').forEach(b =>
             b.addEventListener('click', () => {
@@ -321,6 +415,16 @@
         fetch(`/api/recompose/available/${SESSION_ID}`)
             .then(r => r.json())
             .then(d => {
+                const revLink = document.getElementById('preview-review-link');
+                if (revLink && d.has_review && d.review_url) {
+                    revLink.href = d.review_url;
+                    revLink.classList.remove('hidden');
+                }
+                const redoLink = document.getElementById('preview-redo-link');
+                if (redoLink && d.has_source_ppt && d.redo_url) {
+                    redoLink.href = d.redo_url;
+                    redoLink.classList.remove('hidden');
+                }
                 if (d.available) {
                     panel.classList.remove('hidden');
                     _rcState.hasDh = Boolean(d.has_dh);
@@ -371,14 +475,12 @@
                             _syncGroup('.rc-size-btn', 'cratio', _rcState.cratio, SIZE_ACTIVE, SIZE_IDLE);
                         }
                     } else {
-                        status.textContent = '可零费用调整换页停顿、硬字幕开关' + (_rcState.videoMode === 'studio' ? '与演播室背景。' : '。');
+                        status.textContent = HIDE_COST_COPY ? '' : '可零费用互切演播室 / 标准全屏，调整背景、画面切换、换页停顿与硬字幕。';
                         dhTabs?.classList.add('hidden');
                         studioBox?.classList.add('hidden');
                         circleBox?.classList.add('hidden');
                         generalBox?.classList.remove('hidden');
-                        if (_rcState.videoMode === 'studio') {
-                            generalBgWrap?.classList.remove('hidden');
-                        }
+                        _setGeneralVmode(_rcState.videoMode === 'studio' ? 'studio' : 'default');
                     }
                 }
             })
@@ -387,7 +489,7 @@
         async function _doRecompose(fd) {
             const btns = document.querySelectorAll('#recomp-general-submit, #recomp-studio-submit, #recomp-circle-submit');
             btns.forEach(b => { b.disabled = true; b.classList.add('opacity-50', 'cursor-not-allowed'); });
-            status.innerHTML = '⏳ 正在用已有素材重新合成，请稍候（不产生费用）...';
+            status.innerHTML = HIDE_COST_COPY ? '⏳ 正在用已有素材重新合成，请稍候...' : '⏳ 正在用已有素材重新合成，请稍候（不产生费用）...';
             try {
                 const resp = await fetch('/api/recompose', { method: 'POST', body: fd });
                 const data = await resp.json();
@@ -422,6 +524,7 @@
             const fd = new FormData();
             fd.append('session_id', SESSION_ID);
             fd.append('layout_style', 'general');
+            fd.append('video_mode', _rcState.videoMode === 'studio' ? 'studio' : 'default');
             if (_rcState.videoMode === 'studio') {
                 fd.append('studio_bg', _rcState.studioBg);
             }
